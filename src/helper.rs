@@ -1,7 +1,7 @@
 //! The part of the applet that runs as root, started through pkexec.
 //!
-//! It trusts nothing on its input: three verbs, and only for COPR repositories that are
-//! already installed. It can never add a repository.
+//! It trusts nothing on its input: three verbs, and only for COPR or other third-party
+//! repositories that are already installed. It can never add a repository.
 
 use std::{
     fs,
@@ -10,16 +10,31 @@ use std::{
     process::ExitCode,
 };
 
-use crate::copr::{self, Verb};
+use crate::{
+    copr,
+    external::{self, header, is_off, setting},
+    repo::{self, Verb},
+};
 
 pub const ARGUMENT: &str = "--helper";
-const REPOS: &str = "/etc/yum.repos.d";
 /// Written above each line this helper turns off, so only those are turned back on.
 const MARKER: &str = "# fedora-updates-applet disabled this";
 
+/// What the helper may read and change.
+struct Paths {
+    /// DNF's repository directories. The first holds COPR and hand-added files.
+    directories: Vec<PathBuf>,
+    overrides: PathBuf,
+}
+
 pub fn run() -> ExitCode {
-    let dnf = |args: &[&str]| copr::run(copr::dnf_command(args));
-    match serve(io::stdin().lock(), io::stdout(), Path::new(REPOS), dnf) {
+    let paths = Paths {
+        directories: external::DIRECTORIES.map(PathBuf::from).into(),
+        overrides: external::OVERRIDES.into(),
+    };
+    let dnf = |args: &[&str]| repo::run(repo::dnf_command(args));
+    let (input, output) = (io::stdin().lock(), io::stdout());
+    match serve(input, output, &paths, dnf, external::rpm_owner) {
         Ok(()) => ExitCode::SUCCESS,
         Err(_) => ExitCode::FAILURE,
     }
@@ -29,19 +44,48 @@ pub fn run() -> ExitCode {
 fn serve(
     input: impl BufRead,
     mut output: impl Write,
-    repos: &Path,
+    paths: &Paths,
     mut dnf: impl FnMut(&[&str]) -> Result<String, String>,
+    mut owner: impl FnMut(&Path) -> Result<Option<String>, String>,
 ) -> io::Result<()> {
     writeln!(output, "ready")?;
     output.flush()?;
     for line in input.lines() {
-        match handle(&line?, repos, &mut dnf) {
+        let line = line?;
+        let result = match line.strip_prefix("external ") {
+            Some(request) => handle_external(request, paths, &mut dnf, &mut owner),
+            None => handle(&line, &paths.directories[0], &mut dnf),
+        };
+        match result {
             Ok(()) => writeln!(output, "ok")?,
             Err(reason) => writeln!(output, "error {}", reason.replace(['\r', '\n'], " "))?,
         }
         output.flush()?;
     }
     Ok(())
+}
+
+/// The name is only matched against what is installed, never passed on.
+fn handle_external(
+    request: &str,
+    paths: &Paths,
+    dnf: &mut impl FnMut(&[&str]) -> Result<String, String>,
+    owner: &mut impl FnMut(&Path) -> Result<Option<String>, String>,
+) -> Result<(), String> {
+    let (verb, name) = request
+        .split_once(' ')
+        .and_then(|(verb, name)| Some((Verb::parse(verb)?, name)))
+        .ok_or("Unsupported request.")?;
+    let repository = external::discover(&paths.directories, dnf, owner)?
+        .into_iter()
+        .find(|repository| repository.name == name)
+        .ok_or("That repository is not installed.")?;
+    match verb {
+        Verb::Remove => external::remove(&repository, &paths.overrides),
+        Verb::Enable | Verb::Disable => {
+            external::set_enabled(&repository, verb == Verb::Enable, &paths.overrides, dnf)
+        }
+    }
 }
 
 fn handle(
@@ -88,10 +132,6 @@ fn section_id(spec: &str) -> String {
     format!("copr:{id}")
 }
 
-fn header(line: &str) -> Option<&str> {
-    line.trim().strip_prefix('[')?.strip_suffix(']')
-}
-
 /// The installed file that declares this project.
 fn find(repos: &Path, section: &str) -> Result<PathBuf, String> {
     let multilib = format!("{section}:ml");
@@ -109,11 +149,6 @@ fn find(repos: &Path, section: &str) -> Result<PathBuf, String> {
         }
     }
     Err("That COPR repository is not installed.".into())
-}
-
-fn setting(line: &str) -> Option<(&str, &str)> {
-    let (key, value) = line.split_once('=')?;
-    Some((key.trim(), value.trim()))
 }
 
 /// Disabling turns off every enabled section, including the dependency repositories that
@@ -136,10 +171,7 @@ fn switch(text: &str, section: &str, enable: bool) -> String {
         let line = block
             .iter()
             .position(|line| setting(line).is_some_and(|(key, _)| key == "enabled"));
-        let on = line.is_none_or(|i| {
-            let value = setting(block[i]).map(|(_, value)| value.to_ascii_lowercase());
-            !matches!(value.as_deref(), Some("0" | "false" | "no" | "off"))
-        });
+        let on = line.is_none_or(|i| setting(block[i]).is_none_or(|(_, value)| !is_off(value)));
         let marker = block.iter().position(|line| *line == MARKER);
         let restore = marker.is_some() || id == section;
         match line {
@@ -180,6 +212,7 @@ fn replace(path: &Path, text: &str) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::external::fake::{DOCKER, Tree};
 
     const SPEC: &str = "copr.fedorainfracloud.org/tofik/nwg-shell";
     const SECTION: &str = "copr:copr.fedorainfracloud.org:tofik:nwg-shell";
@@ -309,13 +342,68 @@ enabled=0
         let input = format!("remove {SPEC}\nbogus\n");
         let mut output = Vec::new();
         let mut calls = Vec::new();
-        serve(input.as_bytes(), &mut output, &repos.0, |args| {
-            calls.push(args.join(" "));
-            Ok(String::new())
-        })
+        let paths = Paths {
+            directories: vec![repos.0.clone()],
+            overrides: repos.0.join("override.repo"),
+        };
+        serve(
+            input.as_bytes(),
+            &mut output,
+            &paths,
+            |args| {
+                calls.push(args.join(" "));
+                Ok(String::new())
+            },
+            |_| panic!("COPR requests do not ask RPM"),
+        )
         .unwrap();
         assert_eq!(calls, [format!("copr remove {SPEC}")]);
         assert_eq!(output, b"ready\nok\nerror Unsupported request.\n");
+    }
+
+    #[test]
+    fn external_requests_reach_only_installed_third_party_repositories() {
+        let tree = Tree::new("helper");
+        tree.add("etc/docker-ce.repo", DOCKER)
+            .add("usr/owned-by-fedora-repos.fedora.repo", "[fedora]\n")
+            .add("usr/owned-by-fusion-release.a.repo", "[fusion]\n");
+        let paths = Paths {
+            directories: tree.directories(),
+            overrides: tree.overrides(),
+        };
+        let input = "external remove owned-by-fedora-repos.fedora\n\
+                     external disable fedora\n\
+                     external remove fusion\n\
+                     external disable ../docker-ce\n\
+                     external install docker-ce\n\
+                     external disable docker-ce\n\
+                     external enable docker-ce\n\
+                     external remove docker-ce\n";
+        let mut output = Vec::new();
+        serve(
+            input.as_bytes(),
+            &mut output,
+            &paths,
+            |args| tree.dnf(args),
+            Tree::owner,
+        )
+        .unwrap();
+        let replies: Vec<_> = std::str::from_utf8(&output)
+            .unwrap()
+            .lines()
+            .map(|line| line.split(' ').next().unwrap())
+            .collect();
+        assert_eq!(
+            replies,
+            [
+                "ready", "error", "error", "error", "error", "error", "ok", "ok", "ok"
+            ]
+        );
+        assert!(!tree.root.join("etc/docker-ce.repo").exists());
+        for kept in ["owned-by-fedora-repos.fedora", "owned-by-fusion-release.a"] {
+            assert!(tree.root.join(format!("usr/{kept}.repo")).exists());
+        }
+        assert!(!tree.overrides().exists());
     }
 
     #[test]

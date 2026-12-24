@@ -18,9 +18,9 @@ use gpui::{
 
 use crate::{
     Event,
-    copr::{self, Backend},
     dnf::{Package, repo_label},
     icons::{self, glyph},
+    repo::{self, Backend, Kind},
     settings::{Change, Settings, Theme},
     theme::Palette,
     updates::{Phase, Updates},
@@ -34,7 +34,7 @@ const COLUMNS: f32 = 32.;
 const ROW: f32 = 54.;
 const WARNING: f32 = 58.;
 const SETTING: f32 = 58.;
-/// Rows above the COPR section in settings.
+/// Rows above the repository sections in settings.
 const SETTING_ROWS: f32 = 2.;
 /// The interval control's segments. The settings file also accepts other values.
 const INTERVALS: [(&str, &str, Duration); 4] = [
@@ -52,7 +52,7 @@ const THEMES: [(&str, &str, Option<Theme>); 3] = [
 const VISIBLE_ROWS: usize = 6;
 /// The tallest the panel gets, showing either updates or settings.
 const MAX_HEIGHT: f32 = (HEADER + 2. + COLUMNS + ROW * VISIBLE_ROWS as f32 + WARNING + FOOTER)
-    .max(HEADER + 2. + SETTING * SETTING_ROWS + COLUMNS + WARNING + ROW * repos::VISIBLE as f32);
+    .max(HEADER + 2. + SETTING * SETTING_ROWS + repos::MAX_HEIGHT);
 
 fn panel_size(updates: &Updates, expanded: bool) -> Size<Pixels> {
     let mut height = HEADER + 2.;
@@ -188,7 +188,7 @@ impl Panel {
             stays_open,
             settings_open: false,
             hovered: false,
-            backend: Arc::new(copr::System::default()),
+            backend: Arc::new(repo::System::default()),
             repos: Default::default(),
             focus,
             scroll: UniformListScrollHandle::new(),
@@ -197,7 +197,7 @@ impl Panel {
 
     fn expanded(&self) -> bool {
         // The pointer leaves for the password dialog, which must not collapse the panel.
-        self.stays_open || self.hovered || (self.settings_open && self.repos.busy)
+        self.stays_open || self.hovered || (self.settings_open && self.repos.busy.is_some())
     }
 
     fn desired_size(&self) -> Size<Pixels> {
@@ -329,8 +329,11 @@ impl Panel {
                 let back = event.keystroke.key == "left";
                 self.step_theme(if back { THEMES.len() - 1 } else { 1 }, cx)
             }
+            "e" if self.settings_open && !control && !event.is_held => {
+                self.toggle_repos(Kind::External, window, cx)
+            }
             "c" if self.settings_open && !control && !event.is_held => {
-                self.toggle_repos(window, cx)
+                self.toggle_repos(Kind::Copr, window, cx)
             }
             "i" if self.settings_open && !control && !event.is_held => self.step_interval(cx),
             "r" if control => self.refresh(),
@@ -663,7 +666,8 @@ impl Render for Panel {
             .when(self.expanded() && self.settings_open, |panel| {
                 panel
                     .child(self.settings_view(cx))
-                    .child(self.repos_view(cx))
+                    .child(self.repos_view(Kind::Copr, cx))
+                    .child(self.repos_view(Kind::External, cx))
             })
             .when(self.expanded() && !self.settings_open, |panel| {
                 panel
@@ -957,7 +961,7 @@ mod tests {
     }
 
     fn settings_size() -> Size<Pixels> {
-        size(px(WIDTH), px(280.))
+        size(px(WIDTH), px(366.))
     }
 
     #[cfg(debug_assertions)]

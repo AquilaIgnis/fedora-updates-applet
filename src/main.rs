@@ -1,9 +1,11 @@
 mod config;
 mod copr;
 mod dnf;
+mod external;
 mod helper;
 mod icons;
 mod panel;
+mod repo;
 mod session;
 mod settings;
 mod theme;

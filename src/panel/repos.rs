@@ -1,40 +1,87 @@
-//! The COPR section of the settings view.
+//! The repository sections of the settings view: COPR, and other third-party ones.
 
 use gpui::{Context, FontWeight, UniformListScrollHandle, Window, div, prelude::*, px, rgb};
 
 use super::{COLUMNS, Panel, RADIUS, ROW, ScrollIndicator, Tip, WARNING};
 use crate::{
     Event,
-    copr::{Repo, Verb},
     icons::{self, glyph},
+    repo::{Entry, Kind, Verb},
 };
 use gpui::accesskit::{Role, Toggled};
 
-pub(super) const VISIBLE: usize = 5;
+/// The most rows one section shows before it scrolls.
+const VISIBLE: usize = 5;
+/// The rows both sections share, so the panel stays on screen.
+const SHARED: usize = 6;
+/// What a section keeps when the other one is long.
+const HALF: usize = SHARED / 2;
+/// The tallest the two sections get together, each with an error.
+pub(super) const MAX_HEIGHT: f32 = 2. * (COLUMNS + WARNING) + ROW * SHARED as f32;
+
+/// What differs between the sections.
+struct Labels {
+    title: &'static str,
+    empty: &'static str,
+    shortcut: &'static str,
+    header: &'static str,
+    list: &'static str,
+    error: &'static str,
+    toggle: &'static str,
+    delete: &'static str,
+    cancel: &'static str,
+    confirm: &'static str,
+}
+
+fn labels(kind: Kind) -> &'static Labels {
+    match kind {
+        Kind::Copr => &Labels {
+            title: "COPR repositories",
+            empty: "No COPR repositories",
+            shortcut: "C",
+            header: "copr-header",
+            list: "copr",
+            error: "repo-error",
+            toggle: "repo-toggle",
+            delete: "repo-delete",
+            cancel: "repo-cancel",
+            confirm: "repo-confirm",
+        },
+        Kind::External => &Labels {
+            title: "Other external repositories",
+            empty: "No other repositories",
+            shortcut: "E",
+            header: "external-header",
+            list: "external",
+            error: "external-error",
+            toggle: "external-toggle",
+            delete: "external-delete",
+            cancel: "external-cancel",
+            confirm: "external-confirm",
+        },
+    }
+}
 
 #[derive(Default)]
-pub(super) struct Repos {
+struct Section {
     /// `None` until the first listing finishes.
-    list: Option<Vec<Repo>>,
+    list: Option<Vec<Entry>>,
     error: Option<String>,
-    /// A change is running, possibly waiting on the password dialog.
-    pub busy: bool,
-    /// The repository whose deletion awaits confirmation.
-    pub confirm: Option<String>,
     /// Remembered for as long as the panel is open.
     collapsed: bool,
     scroll: UniformListScrollHandle,
 }
 
-impl Repos {
-    pub fn height(&self) -> f32 {
-        let rows = self.list.as_ref().map_or(0, Vec::len).clamp(1, VISIBLE);
-        let error = if self.error.is_some() { WARNING } else { 0. };
-        let rows = if self.collapsed { 0 } else { rows };
-        COLUMNS + error + ROW * rows as f32
+impl Section {
+    /// Rows it would fill with the panel to itself. A message takes one.
+    fn wanted(&self) -> usize {
+        match self.collapsed {
+            true => 0,
+            false => self.list.as_ref().map_or(0, Vec::len).clamp(1, VISIBLE),
+        }
     }
 
-    fn show(&mut self, listed: Result<Vec<Repo>, String>) {
+    fn show(&mut self, listed: Result<Vec<Entry>, String>) {
         match listed {
             Ok(list) => self.list = Some(list),
             Err(error) => self.error = Some(error),
@@ -42,35 +89,86 @@ impl Repos {
     }
 }
 
-impl Panel {
-    pub(super) fn load_repos(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.repos.busy {
-            self.repos.error = None;
-        }
-        let backend = self.backend.clone();
-        cx.spawn_in(window, async move |this, cx| {
-            let listed = cx.background_spawn(async move { backend.list() }).await;
-            let _ = this.update_in(cx, |this, window, cx| {
-                this.repos.show(listed);
-                this.resize(window, cx);
-            });
-        })
-        .detach();
+#[derive(Default)]
+pub(super) struct Repos {
+    /// In `Kind::ALL` order.
+    sections: [Section; 2],
+    /// The section whose change is running, possibly waiting on the password dialog.
+    pub busy: Option<Kind>,
+    /// The repository whose deletion awaits confirmation.
+    pub confirm: Option<(Kind, String)>,
+}
+
+impl Repos {
+    fn section(&self, kind: Kind) -> &Section {
+        &self.sections[kind as usize]
     }
 
-    pub(super) fn toggle_repos(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.repos.collapsed = !self.repos.collapsed;
+    fn section_mut(&mut self, kind: Kind) -> &mut Section {
+        &mut self.sections[kind as usize]
+    }
+
+    /// The rows a section shows, which shrinks while the other one needs room.
+    fn rows(&self, kind: Kind) -> usize {
+        let other = self.sections[1 - kind as usize].wanted();
+        let room = SHARED.saturating_sub(other).max(HALF);
+        self.section(kind).wanted().min(room)
+    }
+
+    pub fn height(&self) -> f32 {
+        Kind::ALL
+            .into_iter()
+            .map(|kind| {
+                let error = match self.section(kind).error {
+                    Some(_) => WARNING,
+                    None => 0.,
+                };
+                COLUMNS + error + ROW * self.rows(kind) as f32
+            })
+            .sum()
+    }
+}
+
+impl Panel {
+    pub(super) fn load_repos(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        for kind in Kind::ALL {
+            if self.repos.busy != Some(kind) {
+                self.repos.section_mut(kind).error = None;
+            }
+            // Separately, so a slow listing does not hold back the other.
+            let backend = self.backend.clone();
+            cx.spawn_in(window, async move |this, cx| {
+                let listed = cx.background_spawn(async move { backend.list(kind) }).await;
+                let _ = this.update_in(cx, |this, window, cx| {
+                    this.repos.section_mut(kind).show(listed);
+                    this.resize(window, cx);
+                });
+            })
+            .detach();
+        }
+    }
+
+    pub(super) fn toggle_repos(&mut self, kind: Kind, window: &mut Window, cx: &mut Context<Self>) {
+        let section = self.repos.section_mut(kind);
+        section.collapsed = !section.collapsed;
         self.repos.confirm = None;
         self.resize(window, cx);
     }
 
     /// Runs one change at a time, off the UI thread because it may wait for a password.
-    fn change_repo(&mut self, verb: Verb, id: String, window: &mut Window, cx: &mut Context<Self>) {
-        if self.repos.busy {
+    fn change_repo(
+        &mut self,
+        kind: Kind,
+        verb: Verb,
+        id: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.repos.busy.is_some() {
             return;
         }
-        self.repos.busy = true;
-        self.repos.error = None;
+        self.repos.busy = Some(kind);
+        self.repos.section_mut(kind).error = None;
         self.repos.confirm = None;
         self.resize(window, cx);
         let backend = self.backend.clone();
@@ -78,19 +176,20 @@ impl Panel {
         cx.spawn_in(window, async move |this, cx| {
             let (changed, listed) = cx
                 .background_spawn(async move {
-                    let changed = backend.apply(verb, &id);
+                    let changed = backend.apply(kind, verb, &id);
                     // Sent from here so it still happens if the panel has been closed.
                     if changed.is_ok() {
                         let _ = events.try_send(Event::ReposChanged);
                     }
-                    (changed, backend.list())
+                    (changed, backend.list(kind))
                 })
                 .await;
             let _ = this.update_in(cx, |this, window, cx| {
-                this.repos.busy = false;
-                this.repos.show(listed);
+                this.repos.busy = None;
+                let section = this.repos.section_mut(kind);
+                section.show(listed);
                 if let Err(error) = changed {
-                    this.repos.error = Some(error);
+                    section.error = Some(error);
                 }
                 this.resize(window, cx);
             });
@@ -98,38 +197,41 @@ impl Panel {
         .detach();
     }
 
-    pub(super) fn repos_view(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    pub(super) fn repos_view(&self, kind: Kind, cx: &mut Context<Self>) -> impl IntoElement {
         let palette = self.palette();
-        let count = self.repos.list.as_ref().map_or(0, Vec::len);
-        let empty = match (&self.repos.list, &self.repos.error) {
-            (Some(_), _) => "No COPR repositories",
+        let labels = labels(kind);
+        let section = self.repos.section(kind);
+        let count = section.list.as_ref().map_or(0, Vec::len);
+        let empty = match (&section.list, &section.error) {
+            (Some(_), _) => labels.empty,
             (None, Some(_)) => "Unavailable",
             (None, None) => "Loading…",
         };
-        let open = !self.repos.collapsed;
-        let title = match &self.repos.list {
-            Some(list) => format!("COPR repositories ({})", list.len()),
-            None => "COPR repositories".into(),
+        let open = !section.collapsed;
+        let title = match &section.list {
+            Some(list) => format!("{} ({})", labels.title, list.len()),
+            None => labels.title.into(),
         };
         let chevron = if open {
             icons::CHEVRON_DOWN
         } else {
             icons::CHEVRON_RIGHT
         };
-        // The header is the bottom of the panel when nothing is shown below it.
-        let last = !open && self.repos.error.is_none();
+        // The last section reaches the panel's rounded corners.
+        let bottom = kind == Kind::External;
+        let header_is_last = bottom && !open && section.error.is_none();
         div()
             .flex()
             .flex_col()
             .flex_shrink_0()
             .child(
                 div()
-                    .id("copr-header")
-                    .debug_selector(|| "copr-header".into())
+                    .id(labels.header)
+                    .debug_selector(|| labels.header.into())
                     .role(Role::Button)
-                    .aria_label("COPR repositories")
+                    .aria_label(labels.title)
                     .aria_expanded(open)
-                    .aria_keyshortcuts("C")
+                    .aria_keyshortcuts(labels.shortcut)
                     .flex()
                     .flex_shrink_0()
                     .items_center()
@@ -137,7 +239,10 @@ impl Panel {
                     .px(px(18.))
                     .h(px(COLUMNS))
                     .bg(rgb(palette.column_header))
-                    .when(last, |header| header.rounded_b(px(RADIUS - 1.)))
+                    // Keeps the two headers apart when the first is collapsed.
+                    .border_t_1()
+                    .border_color(rgb(palette.line))
+                    .when(header_is_last, |header| header.rounded_b(px(RADIUS - 1.)))
                     .text_size(px(12.))
                     .text_color(rgb(palette.header_text))
                     .font_weight(FontWeight::SEMIBOLD)
@@ -151,15 +256,19 @@ impl Panel {
                             .child(glyph(chevron, 14., palette.header_text))
                             .child(title),
                     )
-                    .when(self.repos.busy, |header| header.child("Working…"))
-                    .on_click(cx.listener(|this, _, window, cx| this.toggle_repos(window, cx))),
+                    .when(self.repos.busy == Some(kind), |header| {
+                        header.child("Working…")
+                    })
+                    .on_click(
+                        cx.listener(move |this, _, window, cx| this.toggle_repos(kind, window, cx)),
+                    ),
             )
-            .when_some(self.repos.error.clone(), |section, error| {
-                section.child(
+            .when_some(section.error.clone(), |view, error| {
+                view.child(
                     div()
-                        .id("repo-error")
-                        .debug_selector(|| "repo-error".into())
-                        .when(!open, |banner| banner.rounded_b(px(RADIUS - 1.)))
+                        .id(labels.error)
+                        .debug_selector(|| labels.error.into())
+                        .when(bottom && !open, |banner| banner.rounded_b(px(RADIUS - 1.)))
                         .h(px(WARNING))
                         .flex_shrink_0()
                         .overflow_y_scroll()
@@ -172,8 +281,8 @@ impl Panel {
                         .child(error),
                 )
             })
-            .when(open && count == 0, |section| {
-                section.child(
+            .when(open && count == 0, |view| {
+                view.child(
                     div()
                         .flex()
                         .items_center()
@@ -184,27 +293,39 @@ impl Panel {
                         .child(empty),
                 )
             })
-            .when(open && count > 0, |section| {
-                section.child(
+            .when(open && count > 0, |view| {
+                view.child(
                     gpui::uniform_list(
-                        "copr",
+                        labels.list,
                         count,
-                        cx.processor(|this, range: std::ops::Range<usize>, _, cx| {
-                            range.filter_map(|index| this.repo_row(index, cx)).collect()
+                        cx.processor(move |this, range: std::ops::Range<usize>, _, cx| {
+                            range
+                                .filter_map(|index| this.repo_row(kind, index, cx))
+                                .collect()
                         }),
                     )
-                    .track_scroll(&self.repos.scroll)
+                    .track_scroll(&section.scroll)
                     .with_decoration(ScrollIndicator(palette.scroll_thumb))
-                    .h(px(ROW * count.min(VISIBLE) as f32)),
+                    .h(px(ROW * self.repos.rows(kind) as f32)),
                 )
             })
     }
 
-    fn repo_row(&self, index: usize, cx: &mut Context<Self>) -> Option<impl IntoElement + use<>> {
-        let repo = self.repos.list.as_ref()?.get(index)?.clone();
+    fn repo_row(
+        &self,
+        kind: Kind,
+        index: usize,
+        cx: &mut Context<Self>,
+    ) -> Option<impl IntoElement + use<>> {
+        let labels = labels(kind);
+        let repo = self.repos.section(kind).list.as_ref()?.get(index)?.clone();
         let palette = self.palette();
-        let busy = self.repos.busy;
-        let confirming = self.repos.confirm.as_ref() == Some(&repo.id);
+        let busy = self.repos.busy.is_some();
+        let confirming = self
+            .repos
+            .confirm
+            .as_ref()
+            .is_some_and(|(asked, id)| *asked == kind && *id == repo.id);
         let (status, status_color) = match (confirming, repo.enabled) {
             (true, _) => ("Delete this repository?", palette.warning_text),
             (false, true) => ("Enabled", palette.muted),
@@ -224,7 +345,7 @@ impl Panel {
                 .when(busy, |button| button.opacity(0.5))
                 .when(!busy, |button| button.cursor_pointer())
         };
-        let full_id = repo.id.clone();
+        let detail = repo.detail.clone();
         let row = div()
             .id(index)
             .w_full()
@@ -242,14 +363,14 @@ impl Panel {
                     .flex_col()
                     .flex_1()
                     .min_w_0()
-                    .tooltip(move |_, cx| cx.new(|_| Tip(full_id.clone(), palette)).into())
+                    .tooltip(move |_, cx| cx.new(|_| Tip(detail.clone(), palette)).into())
                     .child(
                         div()
                             .truncate()
                             .text_size(px(14.))
                             .line_height(px(20.))
                             .font_weight(FontWeight::SEMIBOLD)
-                            .child(repo.name().to_owned()),
+                            .child(repo.name.clone()),
                     )
                     .child(
                         div()
@@ -263,7 +384,7 @@ impl Panel {
             let id = repo.id;
             return Some(
                 row.child(
-                    button("repo-cancel")
+                    button(labels.cancel)
                         .px(px(12.))
                         .text_size(px(13.))
                         .bg(rgb(palette.cancel_button))
@@ -274,7 +395,7 @@ impl Panel {
                         })),
                 )
                 .child(
-                    button("repo-confirm")
+                    button(labels.confirm)
                         .px(px(12.))
                         .text_size(px(13.))
                         .font_weight(FontWeight::SEMIBOLD)
@@ -282,7 +403,7 @@ impl Panel {
                         .text_color(rgb(palette.on_danger))
                         .child("Delete")
                         .on_click(cx.listener(move |this, _, window, cx| {
-                            this.change_repo(Verb::Remove, id.clone(), window, cx)
+                            this.change_repo(kind, Verb::Remove, id.clone(), window, cx)
                         })),
                 ),
             );
@@ -293,45 +414,47 @@ impl Panel {
             Verb::Enable
         };
         let (toggle_id, delete_id) = (repo.id.clone(), repo.id.clone());
+        let toggle = button(labels.toggle)
+            .role(Role::Switch)
+            .aria_label(format!("Enable {}", repo.name))
+            .aria_toggled(if repo.enabled {
+                Toggled::True
+            } else {
+                Toggled::False
+            })
+            .justify_start()
+            .when(repo.enabled, |switch| switch.justify_end())
+            .w(px(44.))
+            .h(px(24.))
+            .px(px(3.))
+            .rounded_full()
+            .bg(rgb(if repo.enabled {
+                palette.switch_on
+            } else {
+                palette.switch_off
+            }))
+            .child(div().size(px(18.)).rounded_full().bg(rgb(if repo.enabled {
+                palette.knob_on
+            } else {
+                palette.knob_off
+            })))
+            .on_click(cx.listener(move |this, _, window, cx| {
+                this.change_repo(kind, verb, toggle_id.clone(), window, cx)
+            }));
+        if !repo.removable {
+            // Keeps the switches in one column.
+            return Some(row.child(toggle).child(div().w(px(30.)).flex_shrink_0()));
+        }
         Some(
-            row.child(
-                button("repo-toggle")
-                    .role(Role::Switch)
-                    .aria_label(format!("Enable {}", repo.name()))
-                    .aria_toggled(if repo.enabled {
-                        Toggled::True
-                    } else {
-                        Toggled::False
-                    })
-                    .justify_start()
-                    .when(repo.enabled, |switch| switch.justify_end())
-                    .w(px(44.))
-                    .h(px(24.))
-                    .px(px(3.))
-                    .rounded_full()
-                    .bg(rgb(if repo.enabled {
-                        palette.switch_on
-                    } else {
-                        palette.switch_off
-                    }))
-                    .child(div().size(px(18.)).rounded_full().bg(rgb(if repo.enabled {
-                        palette.knob_on
-                    } else {
-                        palette.knob_off
-                    })))
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        this.change_repo(verb, toggle_id.clone(), window, cx)
-                    })),
-            )
-            .child(
-                button("repo-delete")
-                    .aria_label(format!("Delete {}", repo.name()))
+            row.child(toggle).child(
+                button(labels.delete)
+                    .aria_label(format!("Delete {}", repo.name))
                     .w(px(30.))
                     .hover(|button| button.bg(rgb(palette.control_hover)))
                     .child(glyph(icons::TRASH, 16., palette.icon))
                     .on_click(cx.listener(move |this, _, _, cx| {
-                        if !this.repos.busy {
-                            this.repos.confirm = Some(delete_id.clone());
+                        if this.repos.busy.is_none() {
+                            this.repos.confirm = Some((kind, delete_id.clone()));
                             cx.notify();
                         }
                     })),
@@ -343,29 +466,34 @@ impl Panel {
 #[cfg(test)]
 pub(super) mod tests {
     use super::*;
-    use crate::{copr::Backend, panel::tests::panel_with_events, updates::Updates};
+    use crate::{
+        panel::tests::panel_with_events,
+        repo::{Backend, Entry, Kind, Verb},
+        updates::Updates,
+    };
     use gpui::{Modifiers, Size, TestAppContext, VisualTestContext, WindowHandle, point, size};
     use std::sync::{Arc, Mutex};
 
     /// An in-memory stand-in, so tests never run DNF or polkit.
     #[derive(Default)]
     pub(in crate::panel) struct Fake {
-        repos: Mutex<Vec<Repo>>,
-        calls: Mutex<Vec<(Verb, String)>>,
+        /// In `Kind::ALL` order.
+        repos: Mutex<[Vec<Entry>; 2]>,
+        calls: Mutex<Vec<(Kind, Verb, String)>>,
         refusal: Option<String>,
     }
 
     impl Backend for Fake {
-        fn list(&self) -> Result<Vec<Repo>, String> {
-            Ok(self.repos.lock().unwrap().clone())
+        fn list(&self, kind: Kind) -> Result<Vec<Entry>, String> {
+            Ok(self.repos.lock().unwrap()[kind as usize].clone())
         }
 
-        fn apply(&self, verb: Verb, id: &str) -> Result<(), String> {
-            self.calls.lock().unwrap().push((verb, id.into()));
+        fn apply(&self, kind: Kind, verb: Verb, id: &str) -> Result<(), String> {
+            self.calls.lock().unwrap().push((kind, verb, id.into()));
             if let Some(reason) = &self.refusal {
                 return Err(reason.clone());
             }
-            let mut repos = self.repos.lock().unwrap();
+            let repos = &mut self.repos.lock().unwrap()[kind as usize];
             if verb == Verb::Remove {
                 repos.retain(|repo| repo.id != id);
             } else if let Some(repo) = repos.iter_mut().find(|repo| repo.id == id) {
@@ -375,18 +503,35 @@ pub(super) mod tests {
         }
     }
 
-    fn fake(count: usize, refusal: Option<&str>) -> Arc<Fake> {
-        let repos = (0..count)
-            .map(|i| Repo {
-                id: format!("copr.fedorainfracloud.org/owner/project-{i}"),
+    fn entries(count: usize) -> Vec<Entry> {
+        (0..count)
+            .map(|i| Entry {
+                id: id(i),
+                name: format!("owner/project-{i}"),
+                detail: id(i),
                 enabled: true,
+                removable: true,
             })
-            .collect();
+            .collect()
+    }
+
+    fn fake(count: usize, refusal: Option<&str>) -> Arc<Fake> {
         Arc::new(Fake {
-            repos: Mutex::new(repos),
+            repos: Mutex::new([entries(count), Vec::new()]),
             refusal: refusal.map(str::to_owned),
             ..Default::default()
         })
+    }
+
+    /// Both sections filled. The first external repository comes from a package.
+    fn both(copr: usize, external: usize) -> Arc<Fake> {
+        let backend = fake(copr, None);
+        let mut others = entries(external);
+        if let Some(first) = others.first_mut() {
+            first.removable = false;
+        }
+        backend.repos.lock().unwrap()[1] = others;
+        backend
     }
 
     #[cfg(debug_assertions)]
@@ -437,7 +582,7 @@ pub(super) mod tests {
 
     #[gpui::test]
     fn settings_grow_with_the_repositories_up_to_five_rows(cx: &mut TestAppContext) {
-        for (count, expected) in [(0, 280.), (2, 334.), (11, 496.)] {
+        for (count, expected) in [(0, 366.), (2, 420.), (11, 582.)] {
             let (handle, mut cx, _) = open(cx, true, fake(count, None));
             cx.simulate_keystrokes("ctrl-,");
             cx.run_until_parked();
@@ -453,12 +598,15 @@ pub(super) mod tests {
         click(&mut cx, "settings");
         for verb in [Verb::Disable, Verb::Enable] {
             click(&mut cx, "repo-toggle-1");
-            assert_eq!(backend.calls.lock().unwrap().pop(), Some((verb, id(1))));
+            assert_eq!(
+                backend.calls.lock().unwrap().pop(),
+                Some((Kind::Copr, verb, id(1)))
+            );
             assert_eq!(next_change(&rx), Some(Event::ReposChanged));
             handle
                 .update(&mut cx, |panel, _, _| {
-                    assert!(!panel.repos.busy);
-                    let list = panel.repos.list.as_ref().unwrap();
+                    assert!(panel.repos.busy.is_none());
+                    let list = panel.repos.sections[0].list.as_ref().unwrap();
                     assert_eq!(list[1].enabled, verb == Verb::Enable);
                 })
                 .unwrap();
@@ -489,9 +637,12 @@ pub(super) mod tests {
 
         click(&mut cx, "repo-delete-0");
         click(&mut cx, "repo-confirm-0");
-        assert_eq!(*backend.calls.lock().unwrap(), [(Verb::Remove, id(0))]);
+        assert_eq!(
+            *backend.calls.lock().unwrap(),
+            [(Kind::Copr, Verb::Remove, id(0))]
+        );
         assert_eq!(next_change(&rx), Some(Event::ReposChanged));
-        assert_eq!(height(&mut cx, handle), size(px(440.), px(280.)));
+        assert_eq!(height(&mut cx, handle), size(px(440.), px(366.)));
         assert!(cx.debug_bounds("repo-delete-1").is_none());
     }
 
@@ -504,7 +655,7 @@ pub(super) mod tests {
         click(&mut cx, "repo-toggle-0");
         assert_eq!(next_change(&rx), None);
         assert!(cx.debug_bounds("repo-error").is_some());
-        assert_eq!(height(&mut cx, handle), size(px(440.), px(338.)));
+        assert_eq!(height(&mut cx, handle), size(px(440.), px(424.)));
 
         // Reopening settings starts clean.
         click(&mut cx, "settings");
@@ -517,7 +668,7 @@ pub(super) mod tests {
     fn the_header_collapses_the_list_and_remembers_it(cx: &mut TestAppContext) {
         let backend = fake(2, None);
         let (handle, mut cx, rx) = open(cx, true, backend.clone());
-        let (expanded, collapsed) = (size(px(440.), px(334.)), size(px(440.), px(226.)));
+        let (expanded, collapsed) = (size(px(440.), px(420.)), size(px(440.), px(312.)));
         click(&mut cx, "settings");
         assert_eq!(height(&mut cx, handle), expanded);
 
@@ -544,13 +695,13 @@ pub(super) mod tests {
         let (handle, mut cx, _rx) = open(cx, true, fake(2, None));
         cx.simulate_keystrokes("c ctrl-,");
         cx.run_until_parked();
-        assert_eq!(height(&mut cx, handle), size(px(440.), px(334.)));
+        assert_eq!(height(&mut cx, handle), size(px(440.), px(420.)));
         cx.simulate_keystrokes("c");
         cx.run_until_parked();
-        assert_eq!(height(&mut cx, handle), size(px(440.), px(226.)));
+        assert_eq!(height(&mut cx, handle), size(px(440.), px(312.)));
         cx.simulate_keystrokes("c");
         cx.run_until_parked();
-        assert_eq!(height(&mut cx, handle), size(px(440.), px(334.)));
+        assert_eq!(height(&mut cx, handle), size(px(440.), px(420.)));
     }
 
     #[gpui::test]
@@ -560,13 +711,13 @@ pub(super) mod tests {
         cx.run_until_parked();
         handle
             .update(&mut cx, |panel, window, cx| {
-                panel.change_repo(Verb::Disable, id(0), window, cx);
-                panel.toggle_repos(window, cx);
+                panel.change_repo(Kind::Copr, Verb::Disable, id(0), window, cx);
+                panel.toggle_repos(Kind::Copr, window, cx);
             })
             .unwrap();
         cx.run_until_parked();
         // The header and the error banner, with no rows.
-        assert_eq!(height(&mut cx, handle), size(px(440.), px(284.)));
+        assert_eq!(height(&mut cx, handle), size(px(440.), px(370.)));
     }
 
     #[gpui::test]
@@ -578,15 +729,18 @@ pub(super) mod tests {
         cx.run_until_parked();
         handle
             .update(&mut cx, |panel, window, cx| {
-                panel.change_repo(Verb::Disable, id(0), window, cx);
-                panel.change_repo(Verb::Disable, id(1), window, cx);
+                panel.change_repo(Kind::Copr, Verb::Disable, id(0), window, cx);
+                panel.change_repo(Kind::Copr, Verb::Disable, id(1), window, cx);
                 // The pointer leaves for the password dialog.
                 panel.hovered = false;
                 assert!(panel.expanded());
             })
             .unwrap();
         cx.run_until_parked();
-        assert_eq!(*backend.calls.lock().unwrap(), [(Verb::Disable, id(0))]);
+        assert_eq!(
+            *backend.calls.lock().unwrap(),
+            [(Kind::Copr, Verb::Disable, id(0))]
+        );
         handle
             .update(&mut cx, |panel, _, _| {
                 assert!(!panel.expanded());
@@ -607,5 +761,71 @@ pub(super) mod tests {
             .unwrap();
         cx.run_until_parked();
         assert_eq!(Arc::strong_count(&backend), 1);
+    }
+
+    #[gpui::test]
+    fn the_two_sections_share_the_room(cx: &mut TestAppContext) {
+        // Settings rows, two headers and the rows shown.
+        for (copr, external, rows) in [
+            (11, 7, 3 + 3),
+            (11, 2, 4 + 2),
+            (2, 11, 2 + 4),
+            (0, 11, 1 + 5),
+            (2, 2, 2 + 2),
+        ] {
+            let (handle, mut cx, _rx) = open(cx, true, both(copr, external));
+            cx.simulate_keystrokes("ctrl-,");
+            cx.run_until_parked();
+            let expected = 258. + 54. * rows as f32;
+            assert_eq!(
+                height(&mut cx, handle),
+                size(px(440.), px(expected)),
+                "{copr} and {external}"
+            );
+            // A collapsed section gives its room to the other.
+            cx.simulate_keystrokes("c");
+            cx.run_until_parked();
+            let expected = 258. + 54. * external.clamp(1, 5) as f32;
+            assert_eq!(height(&mut cx, handle), size(px(440.), px(expected)));
+        }
+    }
+
+    #[gpui::test]
+    fn e_collapses_the_external_section(cx: &mut TestAppContext) {
+        let (handle, mut cx, _rx) = open(cx, true, both(2, 2));
+        cx.simulate_keystrokes("ctrl-, e");
+        cx.run_until_parked();
+        assert_eq!(height(&mut cx, handle), size(px(440.), px(366.)));
+    }
+
+    #[cfg(debug_assertions)]
+    #[gpui::test]
+    fn external_repositories_are_switched_and_deleted_on_their_own(cx: &mut TestAppContext) {
+        let backend = both(2, 2);
+        let (_handle, mut cx, rx) = open(cx, true, backend.clone());
+        click(&mut cx, "settings");
+        // A packaged repository can be switched off but not deleted.
+        assert!(cx.debug_bounds("external-delete-0").is_none());
+        click(&mut cx, "external-toggle-0");
+        assert_eq!(next_change(&rx), Some(Event::ReposChanged));
+
+        // Both lists use the same IDs here, so only the right row may ask.
+        click(&mut cx, "external-delete-1");
+        assert!(cx.debug_bounds("external-confirm-1").is_some());
+        assert!(cx.debug_bounds("repo-confirm-1").is_none());
+        click(&mut cx, "external-confirm-1");
+        assert_eq!(
+            *backend.calls.lock().unwrap(),
+            [
+                (Kind::External, Verb::Disable, id(0)),
+                (Kind::External, Verb::Remove, id(1)),
+            ]
+        );
+        assert!(cx.debug_bounds("external-toggle-1").is_none());
+        assert!(cx.debug_bounds("repo-toggle-1").is_some());
+
+        click(&mut cx, "external-header");
+        assert!(cx.debug_bounds("external-toggle-0").is_none());
+        assert!(cx.debug_bounds("repo-toggle-0").is_some());
     }
 }
