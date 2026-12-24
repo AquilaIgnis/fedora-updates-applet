@@ -3,7 +3,7 @@ use gpui::{
     AsyncApp, Bounds, CursorStyle, FocusHandle, FontWeight, HoverListenerMode, KeyDownEvent,
     MouseButton, Pixels, ScrollStrategy, Size, UniformListScrollHandle, Window, WindowBounds,
     WindowDecorations, WindowHandle, WindowKind, WindowOptions,
-    accesskit::Role,
+    accesskit::{Role, Toggled},
     div,
     layer_shell::{
         Anchor, KeyboardInteractivity, Layer, LayerShellNotSupportedError, LayerShellOptions,
@@ -16,6 +16,8 @@ use crate::{
     Event,
     dnf::{Package, repo_label},
     icons::{self, glyph},
+    settings::{Settings, Theme},
+    theme::Palette,
     updates::{Phase, Updates},
 };
 
@@ -25,12 +27,9 @@ const FOOTER: f32 = 58.;
 const COLUMNS: f32 = 32.;
 const ROW: f32 = 54.;
 const WARNING: f32 = 58.;
+const SETTING: f32 = 58.;
 const VISIBLE_ROWS: usize = 6;
 const MAX_HEIGHT: f32 = HEADER + 2. + COLUMNS + ROW * VISIBLE_ROWS as f32 + WARNING + FOOTER;
-const INK: u32 = 0x192338;
-const MUTED: u32 = 0x596980;
-const LINE: u32 = 0xe0e6ef;
-const BLUE: u32 = 0x265ad7;
 
 fn panel_size(updates: &Updates, expanded: bool) -> Size<Pixels> {
     let mut height = HEADER + 2.;
@@ -60,7 +59,7 @@ impl Placement {
         }
     }
 
-    fn options(self, pinned: bool, updates: &Updates, cx: &gpui::App) -> WindowOptions {
+    fn options(self, stays_open: bool, updates: &Updates, cx: &gpui::App) -> WindowOptions {
         let (kind, bounds) = match self {
             // A parentless GPUI floating window is still a tileable Wayland toplevel.
             Self::TopRight => (
@@ -73,7 +72,7 @@ impl Placement {
                     keyboard_interactivity: KeyboardInteractivity::OnDemand,
                     ..Default::default()
                 }),
-                Bounds::new(Default::default(), panel_size(updates, pinned)),
+                Bounds::new(Default::default(), panel_size(updates, stays_open)),
             ),
             // Leave room to expand downwards after the compositor places the dialog.
             Self::Dialog => (
@@ -88,7 +87,7 @@ impl Placement {
             window_decorations: Some(WindowDecorations::Client),
             titlebar: None,
             window_background: gpui::WindowBackgroundAppearance::Transparent,
-            focus: pinned,
+            focus: stays_open,
             is_movable: self == Self::Dialog,
             is_resizable: false,
             ..Default::default()
@@ -97,17 +96,18 @@ impl Placement {
 }
 
 pub async fn open(
-    pinned: bool,
+    stays_open: bool,
     events: Sender<Event>,
     updates: Updates,
+    settings: Settings,
     cx: &AsyncApp,
 ) -> gpui::Result<WindowHandle<Panel>> {
     let open_at = |placement: Placement| {
-        let options = cx.update(|cx| placement.options(pinned, &updates, cx));
+        let options = cx.update(|cx| placement.options(stays_open, &updates, cx));
         let events = events.clone();
         let updates = updates.clone();
         cx.open_window(options, move |window, cx| {
-            cx.new(|cx| Panel::new(placement, pinned, events, updates, window, cx))
+            cx.new(|cx| Panel::new(placement, stays_open, events, updates, settings, window, cx))
         })
     };
     let placement = cx.update(|cx| Placement::preferred(cx.compositor_name()));
@@ -121,7 +121,10 @@ pub struct Panel {
     updates: Updates,
     events: Sender<Event>,
     placement: Placement,
-    pinned: bool,
+    settings: Settings,
+    /// Opened on request from the tray, so it does not collapse when the pointer leaves.
+    stays_open: bool,
+    settings_open: bool,
     hovered: bool,
     focus: FocusHandle,
     scroll: UniformListScrollHandle,
@@ -130,9 +133,10 @@ pub struct Panel {
 impl Panel {
     fn new(
         placement: Placement,
-        pinned: bool,
+        stays_open: bool,
         events: Sender<Event>,
         updates: Updates,
+        settings: Settings,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -146,7 +150,9 @@ impl Panel {
             updates,
             events,
             placement,
-            pinned,
+            settings,
+            stays_open,
+            settings_open: false,
             hovered: false,
             focus,
             scroll: UniformListScrollHandle::new(),
@@ -154,12 +160,20 @@ impl Panel {
     }
 
     fn expanded(&self) -> bool {
-        self.pinned || self.hovered
+        self.stays_open || self.hovered
+    }
+
+    fn desired_size(&self) -> Size<Pixels> {
+        if self.expanded() && self.settings_open {
+            size(px(WIDTH), px(HEADER + 2. + SETTING))
+        } else {
+            panel_size(&self.updates, self.expanded())
+        }
     }
 
     fn resize(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.placement == Placement::Dialog {
-            let desired = panel_size(&self.updates, self.expanded());
+            let desired = self.desired_size();
             if window.bounds().size != desired {
                 window.resize(desired);
             }
@@ -175,9 +189,24 @@ impl Panel {
         self.resize(window, cx);
     }
 
-    pub fn pin(&mut self, pinned: bool, window: &mut Window, cx: &mut Context<Self>) {
-        self.pinned = pinned;
+    pub fn show_list(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.stays_open = true;
+        self.settings_open = false;
         self.resize(window, cx);
+    }
+
+    fn toggle_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.settings_open = !self.settings_open;
+        self.resize(window, cx);
+    }
+
+    fn toggle_theme(&mut self, cx: &mut Context<Self>) {
+        self.settings.theme = match self.settings.theme {
+            Theme::Light => Theme::Dark,
+            Theme::Dark => Theme::Light,
+        };
+        let _ = self.events.try_send(Event::SaveSettings(self.settings));
+        cx.notify();
     }
 
     fn refresh(&self) {
@@ -187,11 +216,16 @@ impl Panel {
     }
 
     fn key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        let control = event.keystroke.modifiers.control;
         match event.keystroke.key.as_str() {
+            "escape" if self.settings_open => self.toggle_settings(window, cx),
             "escape" => window.remove_window(),
-            "enter" if !event.is_held => self.pin(!self.pinned, window, cx),
-            "r" if event.keystroke.modifiers.control => self.refresh(),
-            "down" | "up" | "pagedown" | "pageup" if !self.updates.packages.is_empty() => {
+            "," if control && self.expanded() => self.toggle_settings(window, cx),
+            "space" | "enter" if self.settings_open && !event.is_held => self.toggle_theme(cx),
+            "r" if control => self.refresh(),
+            "down" | "up" | "pagedown" | "pageup"
+                if !self.settings_open && !self.updates.packages.is_empty() =>
+            {
                 let top = (-self.scroll.0.borrow().base_handle.offset().y / px(ROW)) as usize;
                 let last = self.updates.packages.len() - 1;
                 let next = match event.keystroke.key.as_str() {
@@ -202,7 +236,7 @@ impl Panel {
                 };
                 self.scroll
                     .scroll_to_item_strict(next.min(last), ScrollStrategy::Top);
-                self.pin(true, window, cx);
+                cx.notify();
             }
             _ => {}
         }
@@ -210,10 +244,12 @@ impl Panel {
 
     fn header(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let (path, color) = icons::status(&self.updates);
-        let pin_label = if self.pinned {
-            "Unpin list"
+        let palette = self.settings.theme.palette();
+        let status_text = self.settings.theme.status_text(&self.updates);
+        let settings_label = if self.settings_open {
+            "Close settings"
         } else {
-            "Pin list"
+            "Settings"
         };
         div()
             .flex()
@@ -266,7 +302,7 @@ impl Panel {
                                 div()
                                     .text_size(px(13.))
                                     .line_height(px(19.))
-                                    .text_color(rgb(color))
+                                    .text_color(rgb(status_text))
                                     .font_weight(FontWeight::MEDIUM)
                                     .child(self.updates.summary()),
                             ),
@@ -274,28 +310,35 @@ impl Panel {
             )
             .child(
                 div()
-                    .id("pin")
-                    .debug_selector(|| "pin".into())
+                    .id("settings")
+                    .debug_selector(|| "settings".into())
                     .role(Role::Button)
-                    .aria_label(pin_label)
-                    .aria_keyshortcuts("Enter")
+                    .aria_label(settings_label)
+                    .aria_keyshortcuts("Control+,")
                     .flex()
                     .items_center()
                     .justify_center()
                     .size(px(32.))
                     .rounded(px(8.))
                     .cursor_pointer()
-                    .when(self.pinned, |button| button.bg(rgb(0xe6efff)))
-                    .hover(|button| button.bg(rgb(0xdbe8ff)))
-                    .tooltip(move |_, cx| cx.new(|_| Tip(format!("{pin_label}  ·  Enter"))).into())
+                    .when(self.settings_open, |button| {
+                        button.bg(rgb(palette.control_active))
+                    })
+                    .hover(|button| button.bg(rgb(palette.control_hover)))
+                    .tooltip(move |_, cx| {
+                        cx.new(|_| Tip(format!("{settings_label}  ·  Ctrl+,"), palette))
+                            .into()
+                    })
                     .child(glyph(
-                        icons::PIN,
+                        icons::GEAR,
                         18.,
-                        if self.pinned { BLUE } else { MUTED },
+                        if self.settings_open {
+                            palette.ink
+                        } else {
+                            palette.muted
+                        },
                     ))
-                    .on_click(
-                        cx.listener(|this, _, window, cx| this.pin(!this.pinned, window, cx)),
-                    ),
+                    .on_click(cx.listener(|this, _, window, cx| this.toggle_settings(window, cx))),
             )
             .child(
                 div()
@@ -309,13 +352,57 @@ impl Panel {
                     .size(px(32.))
                     .rounded(px(8.))
                     .cursor_pointer()
-                    .hover(|button| button.bg(rgb(0xeef1f6)))
-                    .child(glyph(icons::CLOSE, 17., MUTED))
+                    .hover(|button| button.bg(rgb(palette.control_hover)))
+                    .child(glyph(icons::CLOSE, 17., palette.muted))
                     .on_click(|_, window, _| window.remove_window()),
             )
     }
 
+    fn settings_view(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let palette = self.settings.theme.palette();
+        let dark = self.settings.theme == Theme::Dark;
+        div()
+            .flex()
+            .flex_shrink_0()
+            .h(px(SETTING))
+            .items_center()
+            .justify_between()
+            .px(px(18.))
+            .border_t_1()
+            .border_color(rgb(palette.line))
+            .child(
+                div()
+                    .text_size(px(14.))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child("Dark mode"),
+            )
+            .child(
+                div()
+                    .id("dark-mode")
+                    .debug_selector(|| "dark-mode".into())
+                    .role(Role::Switch)
+                    .aria_label("Dark mode")
+                    .aria_toggled(if dark { Toggled::True } else { Toggled::False })
+                    .flex()
+                    .items_center()
+                    .when(dark, |switch| switch.justify_end())
+                    .w(px(44.))
+                    .h(px(24.))
+                    .px(px(3.))
+                    .rounded_full()
+                    .bg(rgb(if dark {
+                        palette.accent
+                    } else {
+                        palette.switch_off
+                    }))
+                    .cursor_pointer()
+                    .child(div().size(px(18.)).rounded_full().bg(rgb(0xffffff)))
+                    .on_click(cx.listener(|this, _, _, cx| this.toggle_theme(cx))),
+            )
+    }
+
     fn footer(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let palette = self.settings.theme.palette();
         let checked = match &self.updates.last_checked {
             Some(time) => format!("Last checked at {time}"),
             None => "DNF repositories".into(),
@@ -328,15 +415,15 @@ impl Panel {
             .justify_between()
             .px(px(18.))
             .border_t_1()
-            .border_color(rgb(LINE))
+            .border_color(rgb(palette.line))
             .child(
                 div()
                     .flex()
                     .items_center()
                     .gap(px(7.))
-                    .text_color(rgb(MUTED))
+                    .text_color(rgb(palette.muted))
                     .text_size(px(12.))
-                    .child(glyph(icons::CLOCK, 15., MUTED))
+                    .child(glyph(icons::CLOCK, 15., palette.muted))
                     .child(checked),
             )
             .child(
@@ -353,7 +440,7 @@ impl Panel {
                     .h(px(32.))
                     .px(px(13.))
                     .rounded(px(8.))
-                    .bg(rgb(BLUE))
+                    .bg(rgb(palette.accent))
                     .text_color(rgb(0xffffff))
                     .text_size(px(13.))
                     .font_weight(FontWeight::SEMIBOLD)
@@ -361,7 +448,7 @@ impl Panel {
                     .when(!self.updates.checking(), |button| {
                         button
                             .cursor_pointer()
-                            .hover(|s| s.bg(rgb(0x1c48ad)))
+                            .hover(|s| s.bg(rgb(palette.accent_hover)))
                             .on_click(cx.listener(|this, _, _, _| this.refresh()))
                     })
                     .child(glyph(icons::REFRESH, 16., 0xffffff))
@@ -372,7 +459,12 @@ impl Panel {
 
 impl Render for Panel {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let desired = panel_size(&self.updates, self.expanded());
+        // Leaving a hover panel also leaves settings, so the next hover shows updates.
+        if !self.expanded() {
+            self.settings_open = false;
+        }
+        let palette = self.settings.theme.palette();
+        let desired = self.desired_size();
         // A Wayland configure can arrive after hover or package state has changed.
         // Commit the configured frame before requesting the current content size.
         if self.placement == Placement::TopRight && window.bounds().size != desired {
@@ -388,20 +480,23 @@ impl Render for Panel {
             .rounded(px(13.))
             .font_family("Noto Sans")
             .overflow_hidden()
-            .bg(rgb(0xffffff))
-            .text_color(rgb(INK))
+            .bg(rgb(palette.background))
+            .text_color(rgb(palette.ink))
             .border_1()
-            .border_color(rgb(0xc4cedc))
+            .border_color(rgb(palette.border))
             .hover_listener_mode(HoverListenerMode::InputModalityIndependent)
             .on_hover(cx.listener(|this, hovered: &bool, window, cx| {
                 this.hovered = *hovered;
-                if !this.pinned {
+                if !this.stays_open {
                     this.resize(window, cx);
                 }
             }))
             .on_key_down(cx.listener(Self::key_down))
             .child(self.header(cx))
-            .when(self.expanded(), |panel| {
+            .when(self.expanded() && self.settings_open, |panel| {
+                panel.child(self.settings_view(cx))
+            })
+            .when(self.expanded() && !self.settings_open, |panel| {
                 panel
                     .when_some(self.updates.warning.as_deref(), |panel, error| {
                         panel.child(
@@ -410,10 +505,10 @@ impl Render for Panel {
                                 .h(px(WARNING))
                                 .flex_shrink_0()
                                 .overflow_y_scroll()
-                                .bg(rgb(0xfff2eb))
+                                .bg(rgb(palette.warning_background))
                                 .px(px(18.))
                                 .py(px(10.))
-                                .text_color(rgb(0x963720))
+                                .text_color(rgb(palette.warning_text))
                                 .text_size(px(13.))
                                 .line_height(px(18.))
                                 .child(error.to_owned()),
@@ -436,19 +531,21 @@ impl Render for Panel {
                                     .justify_between()
                                     .px(px(18.))
                                     .h(px(COLUMNS))
-                                    .bg(rgb(0xf1f5fb))
+                                    .bg(rgb(palette.column_header))
                                     .text_size(px(12.))
-                                    .text_color(rgb(MUTED))
+                                    .text_color(rgb(palette.muted))
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .child(label)
                                     .child("New version"),
                             )
                             .child(
                                 uniform_list("packages", packages.len(), move |range, _, _| {
-                                    range.map(|i| package_row(i, &packages[i])).collect()
+                                    range
+                                        .map(|i| package_row(i, &packages[i], palette))
+                                        .collect()
                                 })
                                 .track_scroll(&self.scroll)
-                                .with_decoration(ScrollIndicator)
+                                .with_decoration(ScrollIndicator(palette.scroll_thumb))
                                 .flex_1(),
                             )
                     })
@@ -457,7 +554,7 @@ impl Render for Panel {
     }
 }
 
-struct ScrollIndicator;
+struct ScrollIndicator(u32);
 
 impl gpui::UniformListDecoration for ScrollIndicator {
     fn compute(
@@ -488,13 +585,13 @@ impl gpui::UniformListDecoration for ScrollIndicator {
                     .debug_selector(|| "scroll-indicator".into())
                     .top(-offset.y + (view - thumb) * progress)
                     .h(thumb)
-                    .bg(rgb(0xb3c2d9)),
+                    .bg(rgb(self.0)),
             )
             .into_any_element()
     }
 }
 
-fn package_row(index: usize, pkg: &Package) -> impl IntoElement + use<> {
+fn package_row(index: usize, pkg: &Package, palette: &'static Palette) -> impl IntoElement + use<> {
     let detail = format!("{}.{}\n{}\n{}", pkg.name, pkg.arch, pkg.version, pkg.repo);
     div()
         .id(index)
@@ -505,10 +602,12 @@ fn package_row(index: usize, pkg: &Package) -> impl IntoElement + use<> {
         .h(px(ROW))
         .px(px(18.))
         .gap(px(11.))
-        .when(index > 0, |row| row.border_t_1().border_color(rgb(LINE)))
-        .hover(|row| row.bg(rgb(0xf3f7ff)))
-        .tooltip(move |_, cx| cx.new(|_| Tip(detail.clone())).into())
-        .child(glyph(icons::BOX, 18., 0x7586a1).flex_shrink_0())
+        .when(index > 0, |row| {
+            row.border_t_1().border_color(rgb(palette.line))
+        })
+        .hover(|row| row.bg(rgb(palette.row_hover)))
+        .tooltip(move |_, cx| cx.new(|_| Tip(detail.clone(), palette)).into())
+        .child(glyph(icons::BOX, 18., palette.package_icon).flex_shrink_0())
         .child(
             div()
                 .flex()
@@ -528,7 +627,7 @@ fn package_row(index: usize, pkg: &Package) -> impl IntoElement + use<> {
                         .truncate()
                         .text_size(px(12.))
                         .line_height(px(18.))
-                        .text_color(rgb(MUTED))
+                        .text_color(rgb(palette.muted))
                         .child(format!("{}  ·  {}", pkg.arch, repo_label(&pkg.repo))),
                 ),
         )
@@ -538,12 +637,12 @@ fn package_row(index: usize, pkg: &Package) -> impl IntoElement + use<> {
                 .debug_selector(|| format!("version-{index}"))
                 .truncate()
                 .text_size(px(13.))
-                .text_color(rgb(0x344b6a))
+                .text_color(rgb(palette.version))
                 .child(pkg.version.clone()),
         )
 }
 
-struct Tip(String);
+struct Tip(String, &'static Palette);
 
 impl Render for Tip {
     fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
@@ -551,8 +650,8 @@ impl Render for Tip {
             .px(px(10.))
             .py(px(6.))
             .rounded(px(6.))
-            .bg(rgb(INK))
-            .text_color(rgb(0xffffff))
+            .bg(rgb(self.1.tip_background))
+            .text_color(rgb(self.1.tip_text))
             .max_w(px(WIDTH - 24.))
             .text_size(px(12.))
             .line_height(px(18.))
@@ -574,10 +673,31 @@ mod tests {
         updates
     }
 
-    fn layer_panel(cx: &mut TestAppContext, pinned: bool, state: Updates) -> WindowHandle<Panel> {
+    fn layer_panel(
+        cx: &mut TestAppContext,
+        stays_open: bool,
+        state: Updates,
+    ) -> WindowHandle<Panel> {
         let events = async_channel::unbounded().0;
-        cx.open_window(panel_size(&state, pinned), |window, cx| {
-            Panel::new(Placement::TopRight, pinned, events, state, window, cx)
+        panel_with_events(cx, stays_open, state, events)
+    }
+
+    fn panel_with_events(
+        cx: &mut TestAppContext,
+        stays_open: bool,
+        state: Updates,
+        events: Sender<Event>,
+    ) -> WindowHandle<Panel> {
+        cx.open_window(panel_size(&state, stays_open), |window, cx| {
+            Panel::new(
+                Placement::TopRight,
+                stays_open,
+                events,
+                state,
+                Settings::default(),
+                window,
+                cx,
+            )
         })
     }
 
@@ -589,8 +709,8 @@ mod tests {
             "Missing repository".into(),
         ));
         let placement = Placement::preferred("Wayland");
-        for (pinned, height) in [(false, 78.), (true, 550.)] {
-            let options = cx.update(|cx| placement.options(pinned, &state, cx));
+        for (stays_open, height) in [(false, 78.), (true, 550.)] {
+            let options = cx.update(|cx| placement.options(stays_open, &state, cx));
             let WindowKind::LayerShell(layer) = options.kind else {
                 panic!("A normal toplevel can be tiled over the requested panel size");
             };
@@ -622,7 +742,8 @@ mod tests {
     async fn initial_placement_leaves_room_for_the_full_list(cx: &mut TestAppContext) {
         let app = cx.update(|cx| cx.to_async());
         let state = sample();
-        let handle = open(false, async_channel::unbounded().0, state.clone(), &app)
+        let events = async_channel::unbounded().0;
+        let handle = open(false, events, state.clone(), Settings::default(), &app)
             .await
             .unwrap();
         cx.run_until_parked();
@@ -635,7 +756,7 @@ mod tests {
                 let reserved = Bounds::centered(None, panel_size(&state, true), cx);
                 assert!(window.bounds().top() <= reserved.top());
                 assert_eq!(window.bounds().size, panel_size(&state, false));
-                panel.pin(true, window, cx);
+                panel.show_list(window, cx);
                 assert_eq!(window.bounds().size, panel_size(&state, true));
             })
             .unwrap();
@@ -661,40 +782,148 @@ mod tests {
         assert!(cx.debug_bounds("row-0").is_none());
     }
 
+    fn settings_size() -> Size<Pixels> {
+        size(px(WIDTH), px(HEADER + 2. + SETTING))
+    }
+
+    #[cfg(debug_assertions)]
+    fn click(cx: &mut VisualTestContext, selector: &'static str) {
+        let target = cx.debug_bounds(selector).unwrap().center();
+        cx.simulate_click(target, Modifiers::default());
+        cx.run_until_parked();
+    }
+
+    fn window_size(cx: &mut VisualTestContext, handle: WindowHandle<Panel>) -> Size<Pixels> {
+        handle
+            .update(cx, |_, window, _| window.bounds().size)
+            .unwrap()
+    }
+
     #[cfg(debug_assertions)]
     #[gpui::test]
-    fn hovering_expands_leaving_collapses_and_pin_keeps_the_list_open(cx: &mut TestAppContext) {
-        let handle = layer_panel(cx, false, sample());
+    fn hovering_expands_and_leaving_always_collapses(cx: &mut TestAppContext) {
+        let state = sample();
+        let (compact, list) = (panel_size(&state, false), panel_size(&state, true));
+        let handle = layer_panel(cx, false, state);
         let mut cx = VisualTestContext::from_window(handle.into(), cx);
         cx.run_until_parked();
         let inside = point(px(92.), px(33.));
         let outside = point(px(-10.), px(-10.));
-        let check_size = |cx: &mut VisualTestContext, expanded| {
+        cx.simulate_mouse_move(outside, None, Modifiers::default());
+        assert_eq!(window_size(&mut cx, handle), compact);
+        cx.simulate_mouse_move(inside, None, Modifiers::default());
+        assert_eq!(window_size(&mut cx, handle), list);
+        assert!(cx.debug_bounds("pin").is_none());
+        // Neither the old pin shortcut nor scrolling may hold the list open.
+        cx.simulate_keystrokes("enter down pagedown");
+        cx.simulate_mouse_move(outside, None, Modifiers::default());
+        assert_eq!(window_size(&mut cx, handle), compact);
+
+        // Settings are left behind too, so the next hover shows updates again.
+        cx.simulate_mouse_move(inside, None, Modifiers::default());
+        click(&mut cx, "settings");
+        assert_eq!(window_size(&mut cx, handle), settings_size());
+        cx.simulate_mouse_move(outside, None, Modifiers::default());
+        cx.run_until_parked();
+        assert_eq!(window_size(&mut cx, handle), compact);
+        cx.simulate_mouse_move(inside, None, Modifiers::default());
+        cx.run_until_parked();
+        assert_eq!(window_size(&mut cx, handle), list);
+        assert!(cx.debug_bounds("dark-mode").is_none());
+    }
+
+    #[cfg(debug_assertions)]
+    #[gpui::test]
+    fn gear_swaps_the_list_for_settings_and_back(cx: &mut TestAppContext) {
+        let state = sample();
+        let list = panel_size(&state, true);
+        let handle = layer_panel(cx, true, state);
+        let mut cx = VisualTestContext::from_window(handle.into(), cx);
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("dark-mode").is_none());
+
+        click(&mut cx, "settings");
+        assert_eq!(window_size(&mut cx, handle), settings_size());
+        assert!(cx.debug_bounds("dark-mode").is_some());
+        assert!(cx.debug_bounds("refresh").is_none());
+
+        click(&mut cx, "settings");
+        assert_eq!(window_size(&mut cx, handle), list);
+        assert!(cx.debug_bounds("dark-mode").is_none());
+        assert!(cx.debug_bounds("refresh").is_some());
+
+        // Showing the updates from the tray leaves settings.
+        click(&mut cx, "settings");
+        handle
+            .update(&mut cx, |panel, window, cx| panel.show_list(window, cx))
+            .unwrap();
+        cx.run_until_parked();
+        assert_eq!(window_size(&mut cx, handle), list);
+    }
+
+    #[cfg(debug_assertions)]
+    #[gpui::test]
+    fn dark_mode_switch_changes_the_theme_and_asks_to_save_it(cx: &mut TestAppContext) {
+        let (tx, rx) = async_channel::unbounded();
+        let handle = panel_with_events(cx, true, sample(), tx);
+        let mut cx = VisualTestContext::from_window(handle.into(), cx);
+        cx.run_until_parked();
+        click(&mut cx, "settings");
+        for theme in [Theme::Dark, Theme::Light] {
+            click(&mut cx, "dark-mode");
+            assert_eq!(
+                rx.try_recv().unwrap(),
+                Event::SaveSettings(Settings { theme })
+            );
             handle
-                .update(cx, |panel, window, _| {
-                    assert_eq!(panel.expanded(), expanded);
-                    assert_eq!(window.bounds().size, panel_size(&panel.updates, expanded));
+                .update(&mut cx, |panel, _, _| {
+                    assert_eq!(panel.settings.theme, theme)
                 })
                 .unwrap();
-        };
-        cx.simulate_mouse_move(outside, None, Modifiers::default());
-        check_size(&mut cx, false);
-        cx.simulate_mouse_move(inside, None, Modifiers::default());
-        check_size(&mut cx, true);
-        cx.simulate_mouse_move(outside, None, Modifiers::default());
-        check_size(&mut cx, false);
-
-        cx.simulate_mouse_move(inside, None, Modifiers::default());
-        let pin = cx.debug_bounds("pin").unwrap().center();
-        cx.simulate_click(pin, Modifiers::default());
-        cx.simulate_mouse_move(outside, None, Modifiers::default());
-        check_size(&mut cx, true);
-        cx.simulate_keystrokes("enter");
-        check_size(&mut cx, false);
+        }
+        assert!(rx.is_empty());
     }
 
     #[gpui::test]
-    fn pinned_panel_resizes_when_results_or_warnings_change(cx: &mut TestAppContext) {
+    fn settings_work_from_the_keyboard(cx: &mut TestAppContext) {
+        let (tx, rx) = async_channel::unbounded();
+        let state = sample();
+        let list = panel_size(&state, true);
+        let handle = panel_with_events(cx, true, state, tx);
+        let mut cx = VisualTestContext::from_window(handle.into(), cx);
+        cx.run_until_parked();
+        cx.simulate_keystrokes("space");
+        assert!(rx.is_empty());
+
+        cx.simulate_keystrokes("ctrl-,");
+        assert_eq!(window_size(&mut cx, handle), settings_size());
+        cx.simulate_keystrokes("space enter");
+        for theme in [Theme::Dark, Theme::Light] {
+            assert_eq!(
+                rx.try_recv().unwrap(),
+                Event::SaveSettings(Settings { theme })
+            );
+        }
+        // Escape leaves settings before it closes the panel.
+        cx.simulate_keystrokes("escape");
+        assert_eq!(window_size(&mut cx, handle), list);
+        cx.simulate_keystrokes("escape");
+        assert!(handle.update(&mut cx, |_, _, _| ()).is_err());
+    }
+
+    #[gpui::test]
+    async fn a_new_panel_uses_the_saved_theme(cx: &mut TestAppContext) {
+        let app = cx.update(|cx| cx.to_async());
+        let settings = Settings { theme: Theme::Dark };
+        let events = async_channel::unbounded().0;
+        let handle = open(true, events, sample(), settings, &app).await.unwrap();
+        handle
+            .update(cx, |panel, _, _| assert_eq!(panel.settings, settings))
+            .unwrap();
+    }
+
+    #[gpui::test]
+    fn open_panel_resizes_when_results_or_warnings_change(cx: &mut TestAppContext) {
         let handle = layer_panel(cx, true, Updates::default());
         let mut cx = VisualTestContext::from_window(handle.into(), cx);
         for (result, height) in [
@@ -768,9 +997,7 @@ mod tests {
     fn refresh_is_available_after_a_check_and_disabled_while_busy(cx: &mut TestAppContext) {
         let (tx, rx) = async_channel::unbounded();
         let mut state = sample();
-        let handle = cx.open_window(panel_size(&state, true), |window, cx| {
-            Panel::new(Placement::TopRight, true, tx, state.clone(), window, cx)
-        });
+        let handle = panel_with_events(cx, true, state.clone(), tx);
         let mut cx = VisualTestContext::from_window(handle.into(), cx);
         cx.run_until_parked();
         let refresh = cx.debug_bounds("refresh").unwrap().center();

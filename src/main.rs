@@ -1,6 +1,8 @@
 mod dnf;
 mod icons;
 mod panel;
+mod settings;
+mod theme;
 mod tray;
 mod updates;
 
@@ -11,6 +13,7 @@ use gpui::{AppContext, AsyncApp, QuitMode, WindowHandle};
 use ksni::TrayMethods;
 
 use panel::Panel;
+use settings::Settings;
 use tray::Indicator;
 use updates::Updates;
 
@@ -21,6 +24,7 @@ enum Event {
     Show,
     TrayLost,
     Check { refresh: bool },
+    SaveSettings(Settings),
     Checked(dnf::Report),
     Quit,
 }
@@ -68,6 +72,11 @@ fn start_check(refresh: bool, events: Sender<Event>, cx: &AsyncApp) {
 async fn run(window_only: bool, cx: &mut AsyncApp) {
     let (events, inbox) = async_channel::unbounded();
     let mut updates = Updates::default();
+    let settings_path = Settings::path();
+    let mut settings = settings_path
+        .as_deref()
+        .map(Settings::load)
+        .unwrap_or_default();
     let mut window: Option<WindowHandle<Panel>> = None;
     let mut tray = if window_only {
         None
@@ -96,7 +105,7 @@ async fn run(window_only: bool, cx: &mut AsyncApp) {
                     && handle
                         .update(cx, |panel, window, cx| {
                             if event == Event::Show {
-                                panel.pin(true, window, cx);
+                                panel.show_list(window, cx);
                             }
                             window.activate_window();
                         })
@@ -104,7 +113,15 @@ async fn run(window_only: bool, cx: &mut AsyncApp) {
                 {
                     continue;
                 }
-                match panel::open(tray.is_some(), events.clone(), updates.clone(), cx).await {
+                let opened = panel::open(
+                    tray.is_some(),
+                    events.clone(),
+                    updates.clone(),
+                    settings,
+                    cx,
+                )
+                .await;
+                match opened {
                     Ok(handle) => window = Some(handle),
                     Err(error) => {
                         eprintln!("Could not open Fedora Updates ({error:#}).");
@@ -122,6 +139,19 @@ async fn run(window_only: bool, cx: &mut AsyncApp) {
                 start_check(refresh, events.clone(), cx);
             }
             Event::Checked(result) => updates.finish(result),
+            Event::SaveSettings(changed) => {
+                // Kept in memory too, so a reopened panel uses it even if saving fails.
+                settings = changed;
+                match &settings_path {
+                    Some(path) => {
+                        if let Err(error) = settings.save(path) {
+                            eprintln!("Could not save settings ({error}).");
+                        }
+                    }
+                    None => eprintln!("Could not save settings (no config directory)."),
+                }
+                continue;
+            }
             Event::Quit => break,
         }
 
