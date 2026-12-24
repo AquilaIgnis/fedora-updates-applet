@@ -10,6 +10,7 @@ mod copr;
 mod dnf;
 mod external;
 mod flatpak;
+mod fonts;
 mod helper;
 mod icons;
 mod install;

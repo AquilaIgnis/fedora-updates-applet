@@ -13,10 +13,10 @@ use std::{
 
 use async_channel::Sender;
 use gpui::{
-    AsyncApp, Bounds, CursorStyle, Decorations, FocusHandle, FontWeight, HoverListenerMode,
-    KeyDownEvent, MouseButton, MouseDownEvent, Pixels, Point, ResizeEdge, ScrollStrategy, Size,
-    Subscription, UniformListScrollHandle, Window, WindowBounds, WindowDecorations, WindowHandle,
-    WindowKind, WindowOptions,
+    App, AsyncApp, Bounds, CursorStyle, Decorations, FocusHandle, FontWeight, Global,
+    HoverListenerMode, KeyDownEvent, MouseButton, MouseDownEvent, Pixels, Point, ResizeEdge,
+    ScrollStrategy, SharedString, Size, Subscription, UniformListScrollHandle, Window,
+    WindowBounds, WindowDecorations, WindowHandle, WindowKind, WindowOptions,
     accesskit::{Role, Toggled},
     div,
     layer_shell::{
@@ -66,6 +66,8 @@ const THEMES: [(&str, &str, Option<Theme>); 3] = [
     ("theme-dark", "Dark", Some(Theme::Dark)),
 ];
 const VISIBLE_ROWS: usize = 6;
+/// The panel's font where the applet names none.
+const FONT: &str = "Noto Sans";
 /// The size a full window asks for, and the least it shrinks to.
 const WINDOW: (f32, f32) = (720., 800.);
 const WINDOW_MIN: (f32, f32) = (WIDTH, 480.);
@@ -885,7 +887,7 @@ impl Render for Panel {
                     }
                 })
             })
-            .font_family("Noto Sans")
+            .font_family(font_family(cx))
             .overflow_hidden()
             .bg(rgb(palette.background))
             .text_color(rgb(palette.ink))
@@ -1087,11 +1089,23 @@ fn package_row(index: usize, pkg: Package, palette: Palette) -> impl IntoElement
         )
 }
 
+/// The system's default sans-serif family, which the panel draws with. The applet names it
+/// when it has narrowed down the fonts to load, to what that family needs.
+pub struct Font(pub SharedString);
+
+impl Global for Font {}
+
+fn font_family(cx: &App) -> SharedString {
+    cx.try_global::<Font>()
+        .map_or_else(|| FONT.into(), |font| font.0.clone())
+}
+
 struct Tip(String, Palette);
 
 impl Render for Tip {
-    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         div()
+            .font_family(font_family(cx))
             .px(px(10.))
             .py(px(6.))
             .rounded(px(6.))
@@ -1178,6 +1192,15 @@ mod tests {
                 size(px(440.), px(height))
             );
         }
+    }
+
+    #[gpui::test]
+    fn the_panel_draws_with_the_family_the_applet_names(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            assert_eq!(font_family(cx), FONT);
+            cx.set_global(Font("Example Sans".into()));
+            assert_eq!(font_family(cx), "Example Sans");
+        });
     }
 
     #[gpui::test]

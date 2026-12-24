@@ -302,3 +302,33 @@ mkdir -p target/bench/previous    # holds the committed build's program or progr
 /usr/bin/python3 -I benchit/compare.py before=target/bench/previous/fedora-updates-applet \
     after=target/release/fedora-updates-applet --rounds 9 --presses 600
 ```
+
+## Step 5: fewer fonts
+
+Measured 2026-12-24, same machine, 435 font files (233 MB) installed. "Before" is commit b8a19eb,
+where the panel loads them all. "After", the applet gives it 67 of them (66 MB).
+
+| Measure                                      | Before   | After    |
+| -------------------------------------------- | -------- | -------- |
+| First frame after a boot                     | 363 ms   | 241 ms   |
+| First frame, reopening                       | 215 ms   | 204 ms   |
+| CPU time for each scrolled frame             | 0.88 ms  | 0.87 ms  |
+| Panel open, private dirty                    | 47.7 MB  | 47.5 MB  |
+| Panel open, PSS                              | 98.2 MB  | 98.1 MB  |
+| Tray, idle, before any panel, private dirty  | 1824 kB  | 1836 kB  |
+| Tray, idle, after 40 openings, private dirty | 1868 kB  | 1972 kB  |
+
+- From `benchit/compare.py`, 7 rounds, which now drops the font files from the page cache too:
+  until then its cold first frame left them cached and hid most of this.
+- Finding the fonts takes the applet 15 ms, at startup and after each panel closes.
+
+The sets tried, cold first frame and reopening, against all fonts at 366 and 214 ms:
+
+| Set                                                   | Files | Cold   | Reopening |
+| ----------------------------------------------------- | ----- | ------ | --------- |
+| fontconfig's fallback chain alone                     | 42    | 225 ms | 202 ms    |
+| with bold faces of its proportional families (used)   | 68    | 245 ms | 204 ms    |
+| with bold faces of all its families                   | 84    | 251 ms | 202 ms    |
+| with every weight from regular to bold                | 101   | 266 ms | 206 ms    |
+
+The chain alone drew no bold in fallback scripts and no emoji.

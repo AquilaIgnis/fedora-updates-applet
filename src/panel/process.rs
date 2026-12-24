@@ -21,8 +21,8 @@ use crate::{
 /// How often a closed panel looks whether what it started is done.
 const JOB_POLL: Duration = Duration::from_millis(250);
 
-/// Runs the panel for an applet that started this process with a socket as standard input
-/// and its build as the argument.
+/// Runs the panel for an applet that started this process with a socket as standard input,
+/// its build as the first argument and perhaps a font family as the second.
 pub fn main() -> ExitCode {
     match std::env::args_os().nth(1) {
         None => return refuse(),
@@ -35,6 +35,10 @@ pub fn main() -> ExitCode {
             programs::PANEL
         ),
     }
+    // The applet names the default font when it has narrowed down the ones to load.
+    let family = std::env::args_os()
+        .nth(2)
+        .and_then(|family| family.into_string().ok());
     let sockets = io::stdin().as_fd().try_clone_to_owned().and_then(|socket| {
         let socket = UnixStream::from(socket);
         Ok((socket.try_clone()?, socket))
@@ -59,6 +63,9 @@ pub fn main() -> ExitCode {
     gpui_platform::application()
         .with_quit_mode(QuitMode::Explicit)
         .run(move |cx| {
+            if let Some(family) = family {
+                cx.set_global(super::Font(family.into()));
+            }
             cx.spawn(async move |cx| {
                 let send = move |message| {
                     // Only fails if the applet is gone.

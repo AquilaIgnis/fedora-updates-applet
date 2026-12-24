@@ -6,7 +6,8 @@
 - Memory of the panel process while its window is open.
 - Resident memory of the idle applet by mapping, with the binary first dropped from the page
   cache, as after a boot.
-- Show to first frame: cold, with what the applet does not map dropped again, then warm.
+- Show to first frame: cold, with what the applet does not map dropped again, the installed fonts
+  included, then warm.
 - CPU time of all the panel's threads for each frame while the list scrolls, from schedstat,
   which counts nanoseconds.
 
@@ -19,6 +20,7 @@ import collections
 import os
 import re
 import statistics
+import subprocess
 import sys
 import time
 
@@ -33,11 +35,20 @@ MAPPINGS = ("binary code", "binary read-only", "binary data", "libraries",
             "heap, stacks, anonymous", "other")
 
 
+def font_files():
+    listed = subprocess.run(["fc-list", "--format", "%{file}\n"], capture_output=True, text=True,
+                            check=True).stdout
+    return sorted(set(listed.splitlines()))
+
+
 def drop_from_cache(binary):
-    """The applet and the panel program beside it. Pages some process has mapped stay."""
-    for program in filter(None, (binary, panel_of(binary))):
+    """The applet, the panel program beside it and every installed font. Pages some process has
+    mapped stay."""
+    programs = [program for program in (binary, panel_of(binary)) if program]
+    for program in programs:
         settle_on_disk(program)
-        descriptor = os.open(program, os.O_RDONLY)
+    for path in programs + font_files():
+        descriptor = os.open(path, os.O_RDONLY)
         os.posix_fadvise(descriptor, 0, 0, os.POSIX_FADV_DONTNEED)
         os.close(descriptor)
 

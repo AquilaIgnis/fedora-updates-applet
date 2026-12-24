@@ -4,8 +4,18 @@ This is a disto ,shell,desktop environment agnostic no dependencies applet utili
 on any fedora distribution. oalgo
 Why ? Because don't have to install the 200 dependencies the usual gnome or kde🤮 program.
 
-- Highly performant SIMD daemon .
-- GPU accelerated UI.
+- Highly performant SIMD ,multi-threaded daemon .
+- GPU accelerated, [customizable](docs/styling.md) UI .
+
+## Look
+
+<p align="center">
+  <img src="repo/1.png" width="32%">
+  <img src="repo/2.png" width="32%">
+  <img src="repo/3.png" width="32%">
+</p>
+
+# Install
 
 # Dev
 

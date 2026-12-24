@@ -1,10 +1,12 @@
 //! The applet program: the tray, the checks, the command line and the root helper.
 
 use std::{
+    cell::RefCell,
     env,
     ffi::OsString,
     path::Path,
     process::ExitCode,
+    rc::Rc,
     sync::Arc,
     thread,
     time::{Duration, Instant},
@@ -16,7 +18,7 @@ use futures_lite::future;
 use ksni::TrayMethods;
 
 use crate::{
-    Event, config, dnf, flatpak, helper, install,
+    Event, config, dnf, flatpak, fonts, helper, install,
     instance::{self, Command},
     panels::{self, Panels},
     protocol::ToPanel,
@@ -228,9 +230,18 @@ async fn run(mode: Mode, events: Sender<Event>, inbox: Receiver<Event>) {
         eprintln!("Could not create the config directory ({error}).");
     }
     let mut settings = reload(settings_path.as_deref(), Settings::default());
+    // Looked for ahead, so that opening a panel does not wait for it.
+    let fonts = Rc::new(RefCell::new(fonts::prepare()));
     let mut panels = Panels::new({
         let events = events.clone();
-        move |id| panels::spawn(panels::command()?, id, events.clone())
+        let fonts = Rc::clone(&fonts);
+        move |id| {
+            let mut command = panels::command()?;
+            if let Some(fonts) = &*fonts.borrow() {
+                fonts.apply(&mut command);
+            }
+            panels::spawn(command, id, events.clone())
+        }
     });
     let mut tray = if mode == Mode::Window {
         None
@@ -275,7 +286,11 @@ async fn run(mode: Mode, events: Sender<Event>, inbox: Receiver<Event>) {
         // What a panel process says is handled like what happens here.
         let event = match event {
             Some(Event::Panel(id, message)) => panels.receive(id, message),
-            Some(Event::PanelGone(id)) => panels.gone(id),
+            Some(Event::PanelGone(id)) => {
+                // Fonts may have come or gone, by updates it installed if nothing else.
+                *fonts.borrow_mut() = fonts::prepare();
+                panels.gone(id)
+            }
             event => event,
         };
         let Some(event) = event else { continue };
