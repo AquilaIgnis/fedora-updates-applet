@@ -10,6 +10,8 @@ Open the gear in the panel (or press `Ctrl+,`) and pick a theme. `Left` and `Rig
 | Light   | Always light                                    |
 | Dark    | Always dark                                     |
 
+In the settings file this is `theme=system`, `theme=light` or `theme=dark`. The default is `system`.
+
 Default reads the `color-scheme` setting from the XDG desktop portal and updates while the applet is running.
 Without a preference or a portal, it is light. With the GTK or GNOME portal you can set it like this:
 
@@ -18,20 +20,8 @@ gsettings set org.gnome.desktop.interface color-scheme prefer-dark
 ```
 
 The panel uses its own light and dark colors, which you can replace in the settings file (see [Colors](#colors)).
+The file's location and format are described in [Settings](settings.md).
 GTK and Qt themes are not applied to it.
-
-## Settings file
-
-`~/.config/fedora-updates-applet/settings`, or under `$XDG_CONFIG_HOME` if set.
-
-Write one `key=value` per line. Lines starting with `#` or `;` are comments.
-The applet rereads the file when you open the panel or its settings, and keeps your other lines when it saves a choice.
-Lines it cannot read are skipped and reported in its terminal output.
-
-| Key              | Values                                       | Default  |
-| ---------------- | -------------------------------------------- | -------- |
-| `theme`          | `system`, `light`, `dark`                    | `system` |
-| `check_interval` | Minutes or hours, like `45m` or `2h` (5m to 168h) | `30m`    |
 
 ## Colors
 
