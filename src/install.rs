@@ -6,9 +6,13 @@ use std::{
     io::{BufRead, BufReader, Read},
     path::Path,
     process::{Command, Stdio},
+    sync::Arc,
     thread,
     time::Duration,
 };
+
+use async_channel::Sender;
+use gpui::{App, AppContext};
 
 use crate::repo::Backend;
 
@@ -50,6 +54,23 @@ pub enum Step {
     Running(String),
     Done,
     Failed(String),
+}
+
+/// Installs in the background, reporting to the applet's event loop. Holds the backend, and
+/// with it any authorization, until done.
+pub fn start(
+    backend: Arc<dyn Backend>,
+    system: bool,
+    flatpak: bool,
+    events: Sender<crate::Event>,
+    cx: &App,
+) {
+    cx.background_spawn(async move {
+        run(&*backend, system, flatpak, |event| {
+            let _ = events.try_send(crate::Event::Install(event));
+        })
+    })
+    .detach();
 }
 
 /// Blocks until both are done. Authorization comes first, so cancelling it cancels all.

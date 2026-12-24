@@ -34,31 +34,28 @@ pub(super) fn button(id: &'static str, label: &'static str) -> gpui::Stateful<gp
 impl Panel {
     /// There is something to install and nothing in the way.
     pub(super) fn can_install(&self) -> bool {
-        !self.updates.packages.is_empty()
-            && !self.updates.checking()
-            && !self.updates.installing()
-            && self.repos.busy.is_none()
+        self.updates.sources().is_some() && self.repos.busy.is_none()
     }
 
     pub(super) fn install(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if !self.can_install() {
             return;
         }
-        let packages = &self.updates.packages;
-        let system = packages.iter().any(|package| package.app_id.is_none());
-        let flatpak = packages.iter().any(|package| package.app_id.is_some());
+        let Some((system, flatpak)) = self.updates.sources() else {
+            return;
+        };
         let started = install::Event::Started { system, flatpak };
         // Shown at once, which also stops a second click.
         self.updates.apply_install(&started);
         let _ = self.events.try_send(Event::Install(started));
-        let (backend, events) = (self.backend.clone(), self.events.clone());
-        // Outlives the panel, and holds the authorization until it is done.
-        cx.background_spawn(async move {
-            install::run(&*backend, system, flatpak, |event| {
-                let _ = events.try_send(Event::Install(event));
-            })
-        })
-        .detach();
+        // Outlives the panel.
+        install::start(
+            self.backend.clone(),
+            system,
+            flatpak,
+            self.events.clone(),
+            cx,
+        );
         self.resize(window, cx);
     }
 

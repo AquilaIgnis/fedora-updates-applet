@@ -37,6 +37,38 @@ impl Updates {
         true
     }
 
+    /// Whether RPMs and Flatpaks are waiting, when an installation can start at all.
+    pub fn sources(&self) -> Option<(bool, bool)> {
+        if self.checking() || self.installing() || self.packages.is_empty() {
+            return None;
+        }
+        let system = self.packages.iter().any(|p| p.app_id.is_none());
+        let flatpak = self.packages.iter().any(|p| p.app_id.is_some());
+        Some((system, flatpak))
+    }
+
+    /// Everything there is to say, for the command line.
+    pub fn report(&self) -> String {
+        let mut lines = vec![self.summary()];
+        lines.extend(self.warning.clone());
+        for (source, step) in &self.install {
+            let state = match step {
+                Step::Running(line) => line.clone(),
+                Step::Done => "Updates installed".into(),
+                Step::Failed(reason) => reason.clone(),
+            };
+            lines.push(format!("{}: {state}", source.label()));
+        }
+        lines.extend(self.packages.iter().map(|pkg| match pkg.app_id {
+            Some(_) => format!("  {}  {}  ({})", pkg.name, pkg.version, pkg.repo),
+            None => format!("  {}.{}  {}", pkg.name, pkg.arch, pkg.version),
+        }));
+        if let Some(time) = &self.last_checked {
+            lines.push(format!("Last checked at {time}"));
+        }
+        lines.join("\n")
+    }
+
     pub fn installing(&self) -> bool {
         self.install
             .iter()
@@ -150,6 +182,43 @@ mod tests {
         state.apply_install(&Event::Finished(Source::Flatpak, Err("x".into())));
         assert!(!state.installing());
         assert_eq!(state.summary(), "1 update available");
+    }
+
+    #[test]
+    fn the_report_and_sources_follow_the_state() {
+        let mut state = Updates::default();
+        assert_eq!(state.sources(), None, "Still checking");
+        state.finish(Report::Complete(Vec::new()));
+        assert_eq!(state.sources(), None, "Nothing listed");
+        let app = Package {
+            app_id: Some("org.example.App//stable".into()),
+            repo: "Flatpak flathub".into(),
+            ..package("App")
+        };
+        state.finish(Report::Partial(
+            vec![package("rpm"), app],
+            "Copr down".into(),
+        ));
+        assert_eq!(state.sources(), Some((true, true)));
+        let report = state.report();
+        assert!(report.starts_with("2 updates · partial results\nCopr down\n"));
+        assert!(report.contains("\n  rpm.x86_64  2.0-1.fc45\n"));
+        assert!(report.contains("\n  App  2.0-1.fc45  (Flatpak flathub)\n"));
+        assert!(
+            report
+                .lines()
+                .last()
+                .unwrap()
+                .starts_with("Last checked at")
+        );
+
+        state.apply_install(&Event::Started {
+            system: true,
+            flatpak: false,
+        });
+        assert_eq!(state.sources(), None);
+        state.apply_install(&Event::Finished(Source::System, Err("broken".into())));
+        assert!(state.report().contains("System packages: broken"));
     }
 
     #[test]

@@ -15,12 +15,13 @@ mod theme;
 mod tray;
 mod updates;
 
-use std::{env, ffi::OsString, path::Path, process::ExitCode, time::Duration};
+use std::{env, ffi::OsString, path::Path, process::ExitCode, sync::Arc, time::Duration};
 
 use async_channel::{Receiver, Sender};
 use gpui::{AppContext, AsyncApp, QuitMode, Task, WindowHandle};
 use ksni::TrayMethods;
 
+use instance::{Command, Reply};
 use panel::Panel;
 use settings::{Change, Settings};
 use tray::Indicator;
@@ -30,6 +31,10 @@ use updates::Updates;
 enum Event {
     /// The user asked for the panel, from the tray or by launching the applet again.
     Show,
+    /// Another launch asked for something over D-Bus.
+    Command(Command, Reply),
+    /// Install everything listed, with no panel needed.
+    InstallAll,
     /// Show the standalone panel if there is still no tray.
     NoTray,
     TrayOnline(bool),
@@ -52,7 +57,8 @@ enum Event {
 /// at login alongside the applet need a moment.
 const TRAY_WAIT: Duration = Duration::from_secs(10);
 
-const USAGE: &str = "Usage: updateApplet [--daemon | --window]";
+const USAGE: &str =
+    "Usage: updateApplet [--daemon | --window | --check | --install | --status | --quit]";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Mode {
@@ -62,6 +68,8 @@ enum Mode {
     Daemon,
     Window,
     Help,
+    /// Ask the running applet, then exit.
+    Send(Command),
 }
 
 fn parse(mut args: impl Iterator<Item = OsString>) -> Option<Mode> {
@@ -69,6 +77,10 @@ fn parse(mut args: impl Iterator<Item = OsString>) -> Option<Mode> {
         None => Mode::Tray,
         Some(arg) if arg == "--daemon" => Mode::Daemon,
         Some(arg) if arg == "--window" => Mode::Window,
+        Some(arg) if arg == "--check" => Mode::Send(Command::Check),
+        Some(arg) if arg == "--install" => Mode::Send(Command::Install),
+        Some(arg) if arg == "--status" => Mode::Send(Command::Status),
+        Some(arg) if arg == "--quit" => Mode::Send(Command::Quit),
         Some(arg) if arg == "-h" || arg == "--help" => Mode::Help,
         Some(_) => return None,
     };
@@ -84,7 +96,7 @@ fn main() -> ExitCode {
     let mode = match parse(args) {
         Some(Mode::Help) => {
             println!(
-                "{USAGE}\n\nCheck Fedora packages at startup and then every check_interval (30m by default).\nRunning it again opens the panel of the running applet.\n  --daemon  stay in the tray, waiting for it if needed (for a user service)\n  --window  skip the tray and show the hover panel directly"
+                "{USAGE}\n\nCheck Fedora packages at startup and then every check_interval (30m by default).\nRunning it again opens the panel of the running applet.\n  --daemon   stay in the tray, waiting for it if needed (for a user service)\n  --window   skip the tray and show the hover panel directly\n\nThese ask the running applet:\n  --check    check for updates now\n  --install  install the listed updates, after the polkit prompt\n  --status   print the updates and how an installation is going\n  --quit     stop it"
             );
             return ExitCode::SUCCESS;
         }
@@ -94,6 +106,19 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
+    // Needs no display, so it also works from a console or over SSH.
+    if let Mode::Send(command) = mode {
+        return match instance::send(zbus::blocking::connection::Builder::session, command) {
+            Ok(text) => {
+                println!("{text}");
+                ExitCode::SUCCESS
+            }
+            Err(reason) => {
+                eprintln!("{reason}");
+                ExitCode::FAILURE
+            }
+        };
+    }
     if !["DISPLAY", "WAYLAND_DISPLAY"]
         .iter()
         .any(|key| env::var_os(key).is_some_and(|s| !s.is_empty()))
@@ -387,7 +412,37 @@ async fn run(mode: Mode, events: Sender<Event>, inbox: Receiver<Event>, cx: &mut
                 }
                 continue;
             }
-            Event::Quit => break,
+            Event::Command(command, reply) => {
+                match answer(command, &updates) {
+                    Ok((text, then)) => {
+                        reply.send(Ok(text));
+                        if let Some(next) = then {
+                            let _ = events.try_send(next);
+                        }
+                    }
+                    Err(reason) => reply.send(Err(reason)),
+                }
+                continue;
+            }
+            Event::InstallAll => {
+                // Asked twice, or a check began in between.
+                let Some((system, flatpak)) = updates.sources() else {
+                    continue;
+                };
+                let started = install::Event::Started { system, flatpak };
+                updates.apply_install(&started);
+                // Its own backend, so the authorization ends with this installation.
+                let backend = Arc::new(repo::System::default());
+                let events = events.clone();
+                cx.update(|cx| install::start(backend, system, flatpak, events, cx));
+            }
+            Event::Quit => {
+                // Lets the reply to `--quit` leave first.
+                cx.background_executor()
+                    .timer(Duration::from_millis(100))
+                    .await;
+                break;
+            }
         }
 
         if let Some(handle) = window {
@@ -413,6 +468,33 @@ async fn run(mode: Mode, events: Sender<Event>, inbox: Receiver<Event>, cx: &mut
         }
     }
     cx.update(|cx| cx.quit());
+}
+
+/// What to tell a command, and what to do about it.
+fn answer(command: Command, updates: &Updates) -> Result<(String, Option<Event>), String> {
+    let done = |text: &str, next| Ok((text.to_owned(), next));
+    match command {
+        Command::Show => done("Showing the updates.", Some(Event::Show)),
+        Command::Status => Ok((updates.report(), None)),
+        Command::Quit => done("Quitting.", Some(Event::Quit)),
+        Command::Check if updates.installing() => Err("An installation is running.".into()),
+        Command::Check if updates.checking() => done("A check is already running.", None),
+        Command::Check => done(
+            "Checking for updates.",
+            Some(Event::Check { refresh: true }),
+        ),
+        Command::Install if updates.installing() => {
+            Err("An installation is already running.".into())
+        }
+        Command::Install if updates.checking() => {
+            Err("A check is running. Try again when it is done.".into())
+        }
+        Command::Install if updates.sources().is_none() => Err("Nothing to install.".into()),
+        Command::Install => done(
+            "Installing updates. Follow it with --status.",
+            Some(Event::InstallAll),
+        ),
+    }
 }
 
 fn wait_for_tray(events: Sender<Event>, cx: &AsyncApp) {
@@ -446,9 +528,53 @@ mod tests {
         assert_eq!(parse(&["--daemon"]), Some(Mode::Daemon));
         assert_eq!(parse(&["--window"]), Some(Mode::Window));
         assert_eq!(parse(&["-h"]), Some(Mode::Help));
+        for (arg, command) in [
+            ("--check", Command::Check),
+            ("--install", Command::Install),
+            ("--status", Command::Status),
+            ("--quit", Command::Quit),
+        ] {
+            assert_eq!(parse(&[arg]), Some(Mode::Send(command)));
+        }
         for bad in [&["--other"][..], &["--daemon", "--window"]] {
             assert_eq!(parse(bad), None);
         }
+    }
+
+    #[test]
+    fn commands_act_only_when_the_state_allows() {
+        let next = |command, updates: &Updates| answer(command, updates).map(|(_, next)| next);
+        let mut updates = Updates::default();
+        // The first check is still running.
+        assert_eq!(next(Command::Check, &updates), Ok(None));
+        assert!(next(Command::Install, &updates).is_err());
+
+        updates.finish(dnf::Report::Complete(Vec::new()));
+        assert_eq!(
+            next(Command::Check, &updates),
+            Ok(Some(Event::Check { refresh: true }))
+        );
+        assert_eq!(
+            answer(Command::Install, &updates),
+            Err("Nothing to install.".into())
+        );
+
+        updates.finish(dnf::Report::Complete(vec![updates::package("rpm")]));
+        assert_eq!(
+            next(Command::Install, &updates),
+            Ok(Some(Event::InstallAll))
+        );
+        assert_eq!(next(Command::Show, &updates), Ok(Some(Event::Show)));
+        assert_eq!(next(Command::Quit, &updates), Ok(Some(Event::Quit)));
+        let (status, then) = answer(Command::Status, &updates).unwrap();
+        assert!(status.contains("rpm.x86_64") && then.is_none());
+
+        updates.apply_install(&install::Event::Started {
+            system: true,
+            flatpak: false,
+        });
+        assert!(next(Command::Install, &updates).is_err());
+        assert!(next(Command::Check, &updates).is_err());
     }
 
     #[gpui::test]
