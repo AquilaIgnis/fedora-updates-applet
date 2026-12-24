@@ -1,8 +1,9 @@
 use std::sync::Arc;
 
 use crate::{
-    dnf::{Package, Report},
+    dnf::Report,
     install::{Event, Source, Step},
+    packages::Packages,
 };
 
 #[derive(Clone, Default)]
@@ -17,7 +18,7 @@ pub enum Phase {
 #[derive(Clone, Default)]
 pub struct Updates {
     pub phase: Phase,
-    pub packages: Arc<[Package]>,
+    pub packages: Arc<Packages>,
     pub last_checked: Option<String>,
     pub warning: Option<String>,
     /// How the last installation went, one entry for each source it covers.
@@ -116,7 +117,7 @@ impl Updates {
         };
         self.phase = phase;
         self.warning = warning;
-        self.packages = packages.into();
+        self.packages = Arc::new(packages);
         self.last_checked = Some(jiff::Zoned::now().strftime("%H:%M").to_string());
     }
 
@@ -124,7 +125,7 @@ impl Updates {
     pub fn remove_flatpaks(&mut self) {
         if self.packages.iter().any(|package| package.app_id.is_some()) {
             let kept = self.packages.iter().filter(|p| p.app_id.is_none());
-            self.packages = kept.cloned().collect();
+            self.packages = Arc::new(kept.collect());
         }
     }
 
@@ -149,12 +150,12 @@ impl Updates {
 }
 
 #[cfg(test)]
-pub fn package(name: &str) -> Package {
-    Package {
-        name: name.into(),
-        arch: "x86_64".into(),
-        version: "2.0-1.fc45".into(),
-        repo: "updates".into(),
+pub fn package(name: &str) -> crate::packages::Package<'_> {
+    crate::packages::Package {
+        name,
+        arch: "x86_64",
+        version: "2.0-1.fc45",
+        repo: "updates",
         app_id: None,
     }
 }
@@ -162,11 +163,12 @@ pub fn package(name: &str) -> Package {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::packages::Package;
 
     #[test]
     fn an_installation_runs_until_every_source_reports() {
         let mut state = Updates::default();
-        state.finish(Report::Complete(vec![package("rpm")]));
+        state.finish(Report::Complete(vec![package("rpm")].into()));
         state.apply_install(&Event::Started {
             system: true,
             flatpak: true,
@@ -188,15 +190,15 @@ mod tests {
     fn the_report_and_sources_follow_the_state() {
         let mut state = Updates::default();
         assert_eq!(state.sources(), None, "Still checking");
-        state.finish(Report::Complete(Vec::new()));
+        state.finish(Report::Complete(Packages::default()));
         assert_eq!(state.sources(), None, "Nothing listed");
         let app = Package {
-            app_id: Some("org.example.App//stable".into()),
-            repo: "Flatpak flathub".into(),
+            app_id: Some("org.example.App//stable"),
+            repo: "Flatpak flathub",
             ..package("App")
         };
         state.finish(Report::Partial(
-            vec![package("rpm"), app],
+            vec![package("rpm"), app].into(),
             "Copr down".into(),
         ));
         assert_eq!(state.sources(), Some((true, true)));
@@ -225,12 +227,12 @@ mod tests {
     fn flatpaks_can_be_dropped_without_touching_packages() {
         let mut state = Updates::default();
         let app = Package {
-            app_id: Some("org.example.App//stable".into()),
+            app_id: Some("org.example.App//stable"),
             ..package("app")
         };
-        state.finish(Report::Complete(vec![package("rpm"), app]));
+        state.finish(Report::Complete(vec![package("rpm"), app].into()));
         state.remove_flatpaks();
-        assert_eq!(&*state.packages, &[package("rpm")]);
+        assert_eq!(*state.packages, vec![package("rpm")].into());
     }
 
     #[test]
@@ -238,7 +240,7 @@ mod tests {
         let mut state = Updates::default();
         assert!(state.checking());
         assert!(!state.begin());
-        state.finish(Report::Complete(vec![package("firefox")]));
+        state.finish(Report::Complete(vec![package("firefox")].into()));
         assert_eq!(state.summary(), "1 update available");
         let checked = state.last_checked.clone().unwrap();
 
@@ -247,10 +249,10 @@ mod tests {
         state.finish(Report::Failed("Repository unavailable".into()));
         assert_eq!(state.summary(), "Update check failed");
         assert_eq!(state.last_checked, Some(checked));
-        assert_eq!(&*state.packages, &[package("firefox")]);
+        assert_eq!(*state.packages, vec![package("firefox")].into());
 
         assert!(state.begin());
-        state.finish(Report::Complete(Vec::new()));
+        state.finish(Report::Complete(Packages::default()));
         assert_eq!(state.summary(), "All packages up to date");
         assert!(state.packages.is_empty());
         assert!(state.warning.is_none());

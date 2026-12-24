@@ -1,3 +1,4 @@
+mod appstream;
 mod config;
 mod copr;
 mod dnf;
@@ -7,6 +8,7 @@ mod helper;
 mod icons;
 mod install;
 mod instance;
+mod packages;
 mod panel;
 mod repo;
 mod session;
@@ -549,7 +551,7 @@ mod tests {
         assert_eq!(next(Command::Check, &updates), Ok(None));
         assert!(next(Command::Install, &updates).is_err());
 
-        updates.finish(dnf::Report::Complete(Vec::new()));
+        updates.finish(dnf::Report::Complete(Default::default()));
         assert_eq!(
             next(Command::Check, &updates),
             Ok(Some(Event::Check { refresh: true }))
@@ -559,7 +561,7 @@ mod tests {
             Err("Nothing to install.".into())
         );
 
-        updates.finish(dnf::Report::Complete(vec![updates::package("rpm")]));
+        updates.finish(dnf::Report::Complete(vec![updates::package("rpm")].into()));
         assert_eq!(
             next(Command::Install, &updates),
             Ok(Some(Event::InstallAll))
@@ -593,7 +595,7 @@ mod tests {
 
     #[test]
     fn a_repository_change_during_a_check_runs_another_one_afterwards() {
-        let done = || dnf::Report::Complete(Vec::new());
+        let done = || dnf::Report::Complete(Default::default());
         let mut updates = Updates::default();
         let mut queued = false;
         // The startup check is still running.
@@ -610,7 +612,7 @@ mod tests {
     fn a_finished_installation_is_followed_by_one_check() {
         use install::{Event, Source};
         let mut updates = Updates::default();
-        updates.finish(dnf::Report::Complete(Vec::new()));
+        updates.finish(dnf::Report::Complete(Default::default()));
         let mut queued = false;
         let mut follow =
             |updates: &mut Updates, event| follow_install(updates, &mut queued, &event);
@@ -630,7 +632,7 @@ mod tests {
         ));
         assert!(updates.checking());
 
-        updates.finish(dnf::Report::Complete(Vec::new()));
+        updates.finish(dnf::Report::Complete(Default::default()));
         assert!(!follow(&mut updates, started));
         assert!(!follow(&mut updates, Event::Refused("no".into())));
         assert!(!updates.installing() && !updates.checking());

@@ -436,9 +436,9 @@ mod tests {
     fn text_is_readable_in_both_themes() {
         let mut states = vec![Updates::default()];
         for report in [
-            Report::Complete(vec![]),
-            Report::Complete(vec![package("rpm")]),
-            Report::Partial(vec![], "Offline".into()),
+            Report::Complete(vec![].into()),
+            Report::Complete(vec![package("rpm")].into()),
+            Report::Partial(vec![].into(), "Offline".into()),
             Report::Failed("Offline".into()),
         ] {
             let mut state = Updates::default();

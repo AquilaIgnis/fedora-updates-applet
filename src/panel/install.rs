@@ -107,8 +107,9 @@ impl Panel {
 mod tests {
     use super::*;
     use crate::{
-        dnf::{Package, Report},
+        dnf::Report,
         install::Source,
+        packages::Package,
         panel::{repos::tests::Fake, tests::panel_with_events},
         updates::{Updates, package},
     };
@@ -119,12 +120,12 @@ mod tests {
         let mut packages = vec![package("rpm")];
         if flatpak {
             packages.push(Package {
-                app_id: Some("org.example.App//stable".into()),
+                app_id: Some("org.example.App//stable"),
                 ..package("app")
             });
         }
         let mut updates = Updates::default();
-        updates.finish(Report::Complete(packages));
+        updates.finish(Report::Complete(packages.into()));
         updates
     }
 

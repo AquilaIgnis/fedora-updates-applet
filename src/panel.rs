@@ -21,8 +21,9 @@ use gpui::{
 
 use crate::{
     Event,
-    dnf::{Package, repo_label},
+    dnf::repo_label,
     icons::{self, glyph},
+    packages::Package,
     repo::{self, Backend, Kind},
     settings::{Change, Settings, Theme},
     theme::Palette,
@@ -921,7 +922,7 @@ impl Render for Panel {
                             .child(
                                 uniform_list("packages", packages.len(), move |range, _, _| {
                                     range
-                                        .map(|i| package_row(i, &packages[i], palette))
+                                        .map(|i| package_row(i, packages.get(i), palette))
                                         .collect()
                                 })
                                 .track_scroll(&self.scroll)
@@ -994,8 +995,8 @@ impl gpui::UniformListDecoration for ScrollIndicator {
     }
 }
 
-fn package_row(index: usize, pkg: &Package, palette: Palette) -> impl IntoElement + use<> {
-    let id = match &pkg.app_id {
+fn package_row(index: usize, pkg: Package, palette: Palette) -> impl IntoElement + use<> {
+    let id = match pkg.app_id {
         Some(id) => format!("{}\n{id}", pkg.name),
         None => format!("{}.{}", pkg.name, pkg.arch),
     };
@@ -1027,7 +1028,7 @@ fn package_row(index: usize, pkg: &Package, palette: Palette) -> impl IntoElemen
                         .text_size(px(14.))
                         .line_height(px(20.))
                         .font_weight(FontWeight::SEMIBOLD)
-                        .child(pkg.name.clone()),
+                        .child(pkg.name.to_owned()),
                 )
                 .child(
                     div()
@@ -1035,7 +1036,7 @@ fn package_row(index: usize, pkg: &Package, palette: Palette) -> impl IntoElemen
                         .text_size(px(12.))
                         .line_height(px(18.))
                         .text_color(rgb(palette.muted))
-                        .child(format!("{}  ·  {}", pkg.arch, repo_label(&pkg.repo))),
+                        .child(format!("{}  ·  {}", pkg.arch, repo_label(pkg.repo))),
                 ),
         )
         .child(
@@ -1045,7 +1046,7 @@ fn package_row(index: usize, pkg: &Package, palette: Palette) -> impl IntoElemen
                 .truncate()
                 .text_size(px(13.))
                 .text_color(rgb(palette.version))
-                .child(pkg.version.clone()),
+                .child(pkg.version.to_owned()),
         )
 }
 
@@ -1077,9 +1078,10 @@ mod tests {
 
     fn sample() -> Updates {
         let mut updates = Updates::default();
-        let mut packages: Vec<_> = (0..25).map(|i| package(&format!("package-{i}"))).collect();
-        packages[1].repo = "copr:copr.fedorainfracloud.org:example:long-repository-name".into();
-        updates.finish(Report::Complete(packages));
+        let names: Vec<_> = (0..25).map(|i| format!("package-{i}")).collect();
+        let mut packages: Vec<_> = names.iter().map(|name| package(name)).collect();
+        packages[1].repo = "copr:copr.fedorainfracloud.org:example:long-repository-name";
+        updates.finish(Report::Complete(packages.into()));
         updates
     }
 
@@ -1117,7 +1119,7 @@ mod tests {
     fn wayland_panel_requests_only_the_space_its_contents_need(cx: &mut TestAppContext) {
         let mut state = sample();
         state.finish(Report::Partial(
-            state.packages.to_vec(),
+            (*state.packages).clone(),
             "Missing repository".into(),
         ));
         let placement = Placement::preferred("Wayland");
@@ -1456,12 +1458,12 @@ mod tests {
         let mut cx = VisualTestContext::from_window(handle.into(), cx);
         for (result, height) in [
             (
-                Report::Partial(sample().packages.to_vec(), "Offline".into()),
+                Report::Partial((*sample().packages).clone(), "Offline".into()),
                 550.,
             ),
-            (Report::Complete(sample().packages.to_vec()), 492.),
-            (Report::Complete(vec![package("firefox")]), 222.),
-            (Report::Complete(vec![]), 136.),
+            (Report::Complete((*sample().packages).clone()), 492.),
+            (Report::Complete(vec![package("firefox")].into()), 222.),
+            (Report::Complete(vec![].into()), 136.),
         ] {
             let mut state = Updates::default();
             state.finish(result);
@@ -1503,7 +1505,7 @@ mod tests {
     fn refresh_does_not_move_the_button_out_from_under_the_pointer(cx: &mut TestAppContext) {
         let mut state = sample();
         state.finish(Report::Partial(
-            state.packages.to_vec(),
+            (*state.packages).clone(),
             "Missing repository".into(),
         ));
         let handle = layer_panel(cx, true, state.clone());

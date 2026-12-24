@@ -80,3 +80,79 @@ target/settings_parse ~/.config/fedora-updates-applet/settings
 Of the memory not freed, 29.7 MB was allocated by the NVIDIA driver, 3.5 MB from the applet binary
 (including its Rust libraries) and about 1 MB by other system libraries. Not freed at exit does not show a
 leak. Whether memory grows over repeated panel openings has not been measured.
+
+## Step 1: lighter update check, compact package list
+
+Measured 2026-12-24, same machine. "Before" is commit 243dbcc, built with the same release profile.
+
+### Processes of one check
+
+`python3 benchit/check.py`, median of 3 runs.
+
+| Command             | Before         | After          |
+| ------------------- | -------------- | -------------- |
+| `dnf5 repoquery`    | 201 MB, 0.51 s | 179 MB, 0.43 s |
+| `flatpak remote-ls` | 493 MB, 1.45 s | 52 MB, 0.33 s  |
+| `flatpak list`      | not run        | 19 MB, 0.02 s  |
+
+- `flatpak` needed that much because asking `remote-ls` for names or versions loads every AppStream
+  catalog. It is now asked for refs and origins only, names come from `flatpak list`, and versions
+  are read from the catalogs by the applet (`src/appstream.rs`).
+- `dnf5` skips optional metadata and runs with `MALLOC_ARENA_MAX=1`.
+- The script confirms both find the same updates. Separately, `cargo test -- --ignored` matched the
+  versions read against `flatpak remote-ls` for all 12845 refs of both remotes.
+
+### Package list
+
+`cargo bench --bench packages`
+
+| Measure              | 300 before | 300 after | 3000 before | 3000 after |
+| -------------------- | ---------- | --------- | ----------- | ---------- |
+| Bytes kept           | 76406      | 13165     | 644160      | 133064     |
+| Peak while parsing   | 112406     | 29379     | 1004160     | 297752     |
+| Allocations          | 1509       | 14        | 15012       | 14         |
+| Parse time           | 60 µs      | 48 µs     | 868 µs      | 603 µs     |
+
+- Huffman coding was not adopted. Names and versions are 8191 bytes for 300 packages, and the best
+  code over single bytes would still need 4695, before its table and decoding on every draw.
+
+### Catalog scan
+
+`cargo bench --bench appstream_scan`, on Flathub's catalog with one ref that is never found.
+
+| Input                                        | Time   | Peak heap |
+| -------------------------------------------- | ------ | --------- |
+| `appstream.xml`, 53.9 MB                     | 4.5 ms | 787 kB    |
+| `appstream.xml.gz`, 11.8 MB                  | 62 ms  | 863 kB    |
+
+| Finding the ends of 4895 entries, in memory  | Time    |
+| -------------------------------------------- | ------- |
+| `memchr::memmem` (SIMD)                      | 1.1 ms  |
+| `str::matches`                               | 12.0 ms |
+| Byte by byte                                 | 90.9 ms |
+
+### The applet itself
+
+`python3 benchit/applet.py before=... after=...`, median of 3 runs, 300 RPMs and 10 Flatpaks.
+Private dirty memory is unchanged: the step is about the processes above.
+
+| State                  | Before  | After   |
+| ---------------------- | ------- | ------- |
+| Tray, idle             | 4.4 MB  | 4.3 MB  |
+| Panel open             | 48.9 MB | 48.8 MB |
+| Panel closed           | 50.9 MB | 50.9 MB |
+| Closed, 10 reopens     | 52.6 MB | 52.5 MB |
+
+### Growth over repeated checks (not fixed)
+
+The idle applet's private dirty memory grows with each check, before and after this step:
+
+| Checks                               | 1       | 10      | 30      | 60      | 100     |
+| ------------------------------------ | ------- | ------- | ------- | ------- | ------- |
+| Before                               | 4404 kB | 5576 kB | 6508 kB |         |         |
+| After                                | 4404 kB | 5456 kB | 6108 kB |         |         |
+| After, a second run                  | 4336 kB | 5456 kB | 6008 kB | 6396 kB | 6584 kB |
+| After, applet `MALLOC_ARENA_MAX=1`   | 4108 kB | 4480 kB | 4828 kB | 5020 kB | 5188 kB |
+
+About half is glibc's per-thread heaps. The rest, about 4 kB a check late in the run, has not been
+traced.

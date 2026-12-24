@@ -128,8 +128,9 @@ mod tests {
     fn preview_limits_rows_without_losing_the_total_or_stale_state() {
         let mut tray = Indicator::new(async_channel::unbounded().0);
         assert!(tray.tool_tip().title.contains("Checking"));
+        let names: Vec<_> = (0..15).map(|i| format!("rpm-{i}")).collect();
         tray.updates.finish(Report::Complete(
-            (0..15).map(|i| package(&format!("rpm-{i}"))).collect(),
+            names.iter().map(|name| package(name)).collect(),
         ));
         let tooltip = tray.tool_tip();
         assert!(tooltip.title.contains("15 updates available"));
@@ -155,7 +156,7 @@ mod tests {
     fn partial_results_are_identified_in_both_the_title_and_tooltip() {
         let mut tray = Indicator::new(async_channel::unbounded().0);
         tray.updates.finish(Report::Partial(
-            vec![package("rpm")],
+            vec![package("rpm")].into(),
             "Copr unavailable".into(),
         ));
         let tip = tray.tool_tip();
@@ -167,7 +168,8 @@ mod tests {
     fn icon_pixels_have_argb_order_and_change_with_status() {
         let mut tray = Indicator::new(async_channel::unbounded().0);
         let checking = tray.icon_pixmap();
-        tray.updates.finish(Report::Complete(vec![package("rpm")]));
+        tray.updates
+            .finish(Report::Complete(vec![package("rpm")].into()));
         let available = tray.icon_pixmap();
         assert_ne!(checking[0].data, available[0].data);
         assert_eq!(available[0].data.len(), 48 * 48 * 4);
@@ -193,9 +195,9 @@ mod tests {
         };
         check(&tray);
         for report in [
-            Report::Complete(vec![package("rpm")]),
-            Report::Complete(vec![]),
-            Report::Partial(vec![package("rpm")], "Offline".into()),
+            Report::Complete(vec![package("rpm")].into()),
+            Report::Complete(vec![].into()),
+            Report::Partial(vec![package("rpm")].into(), "Offline".into()),
             Report::Failed("Offline".into()),
         ] {
             tray.updates.finish(report);
@@ -207,7 +209,7 @@ mod tests {
     fn the_icon_hides_only_when_asked_and_there_is_nothing_to_report() {
         let mut tray = Indicator::new(async_channel::unbounded().0);
         let shown = |tray: &Indicator| matches!(tray.status(), Status::Active);
-        tray.updates.finish(Report::Complete(vec![]));
+        tray.updates.finish(Report::Complete(vec![].into()));
         assert!(shown(&tray), "Off by default");
         tray.hide_when_idle = true;
         assert!(!shown(&tray));
@@ -216,16 +218,16 @@ mod tests {
         assert!(!shown(&tray));
 
         for report in [
-            Report::Complete(vec![package("rpm")]),
+            Report::Complete(vec![package("rpm")].into()),
             Report::Failed("Offline".into()),
-            Report::Partial(vec![], "Copr down".into()),
+            Report::Partial(vec![].into(), "Copr down".into()),
         ] {
             tray.updates.finish(report);
             assert!(shown(&tray));
             tray.updates.begin();
             assert!(shown(&tray));
         }
-        tray.updates.finish(Report::Complete(vec![]));
+        tray.updates.finish(Report::Complete(vec![].into()));
         assert!(!shown(&tray));
     }
 
@@ -246,7 +248,7 @@ mod tests {
         tray.activate(0, 0);
         assert_eq!(rx.try_recv().unwrap(), Event::Show);
         assert!(matches!(&tray.menu()[1], MenuItem::Standard(item) if !item.enabled));
-        tray.updates.finish(Report::Complete(Vec::new()));
+        tray.updates.finish(Report::Complete(Default::default()));
         for menu in tray.menu() {
             if let MenuItem::Standard(item) = menu {
                 assert!(item.enabled);
