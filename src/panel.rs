@@ -736,7 +736,10 @@ impl Render for Tip {
             .py(px(6.))
             .rounded(px(6.))
             .bg(rgb(self.1.tip_background))
-            .text_color(rgb(self.1.tip_text))
+            .text_color(rgb(self.1.ink))
+            // Sets the tooltip apart from a panel of nearly the same color.
+            .border_1()
+            .border_color(rgb(self.1.border))
             .max_w(px(WIDTH - 24.))
             .text_size(px(12.))
             .line_height(px(18.))

@@ -27,7 +27,6 @@ pub struct Palette {
     /// Behind white text on destructive buttons.
     pub danger: u32,
     pub tip_background: u32,
-    pub tip_text: u32,
 }
 
 const LIGHT: Palette = Palette {
@@ -49,8 +48,7 @@ const LIGHT: Palette = Palette {
     scroll_thumb: 0xb3c2d9,
     switch_off: 0xb3c2d9,
     danger: 0xb3261e,
-    tip_background: 0x192338,
-    tip_text: 0xffffff,
+    tip_background: 0xffffff,
 };
 
 const DARK: Palette = Palette {
@@ -72,8 +70,7 @@ const DARK: Palette = Palette {
     scroll_thumb: 0x48566e,
     switch_off: 0x48566e,
     danger: 0xc4392f,
-    tip_background: 0xe7ecf5,
-    tip_text: 0x171c26,
+    tip_background: 0x252d3b,
 };
 
 /// On Linux GPUI takes this from the XDG desktop portal's `color-scheme` setting, where
@@ -147,6 +144,15 @@ mod tests {
     }
 
     #[test]
+    fn tooltips_match_the_theme() {
+        for theme in [Theme::Light, Theme::Dark] {
+            let p = theme.palette();
+            let ratio = contrast(p.tip_background, p.background);
+            assert!(ratio < 2., "{theme:?} tooltip is inverted ({ratio:.1})");
+        }
+    }
+
+    #[test]
     fn text_is_readable_in_both_themes() {
         let mut states = vec![Updates::default()];
         for report in [
@@ -171,7 +177,7 @@ mod tests {
                 (0xffffff, p.accent),
                 (0xffffff, p.danger),
                 (p.warning_text, p.background),
-                (p.tip_text, p.tip_background),
+                (p.ink, p.tip_background),
             ];
             for (text, background) in pairs {
                 let ratio = contrast(text, background);
