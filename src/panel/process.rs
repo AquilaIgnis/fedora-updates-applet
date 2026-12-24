@@ -2,7 +2,7 @@
 //! the panel asks, and exits once the window is closed and whatever it started is done.
 
 use std::{
-    fs, io,
+    io,
     os::{fd::AsFd, unix::net::UnixStream},
     process::ExitCode,
     thread,
@@ -14,17 +14,27 @@ use futures_lite::future;
 use gpui::{AsyncApp, QuitMode};
 
 use crate::{
-    Event,
+    Event, programs,
     protocol::{self, FromPanel, ToPanel},
 };
 
 /// How often a closed panel looks whether what it started is done.
 const JOB_POLL: Duration = Duration::from_millis(250);
 
-/// Runs the panel for an applet that started this process with a socket as standard input.
+/// Runs the panel for an applet that started this process with a socket as standard input
+/// and its build as the argument.
 pub fn main() -> ExitCode {
-    // So `ps` and `top` show the applet's name rather than "exe".
-    let _ = fs::write("/proc/self/comm", env!("CARGO_PKG_NAME"));
+    match std::env::args_os().nth(1) {
+        None => return refuse(),
+        Some(build) if build == programs::BUILD => {}
+        // It usually still works, as after an update of a running applet. In a checkout,
+        // `cargo run` rebuilds only the applet.
+        Some(_) => eprintln!(
+            "{} was built from other sources than the applet. Restart the applet, or run \
+             `cargo build` in a checkout.",
+            programs::PANEL
+        ),
+    }
     let sockets = io::stdin().as_fd().try_clone_to_owned().and_then(|socket| {
         let socket = UnixStream::from(socket);
         Ok((socket.try_clone()?, socket))
@@ -44,8 +54,7 @@ pub fn main() -> ExitCode {
     });
     // There is nothing to show until the applet says what. Anyone else is turned away.
     let Ok(open @ ToPanel::Open { .. }) = applet.recv_blocking() else {
-        eprintln!("{} is only for the applet's own use.", protocol::ARGUMENT);
-        return ExitCode::FAILURE;
+        return refuse();
     };
     gpui_platform::application()
         .with_quit_mode(QuitMode::Explicit)
@@ -61,6 +70,11 @@ pub fn main() -> ExitCode {
             .detach();
         });
     ExitCode::SUCCESS
+}
+
+fn refuse() -> ExitCode {
+    eprintln!("{} is only for the applet's own use.", programs::PANEL);
+    ExitCode::FAILURE
 }
 
 /// What the panel asks of the applet.

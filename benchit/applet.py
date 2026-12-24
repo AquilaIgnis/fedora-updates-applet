@@ -4,6 +4,9 @@
     python3 benchit/applet.py [LABEL=]BINARY... [--runs N] [--packages N] [--cycles N]
         [--checks N]
 
+A BINARY is the applet. A `fedora-updates-applet-panel` beside it is the panel it opens, and its
+processes are counted too; builds from before there were two programs have none.
+
 Give more than one binary to compare them side by side, for example against commit 243dbcc:
 
     mkdir -p target/bench/before && git archive 243dbcc | tar -x -C target/bench/before
@@ -281,12 +284,19 @@ esac
         shutil.rmtree(self.root, ignore_errors=True)
 
 
+def panel_of(binary):
+    """The panel program beside the applet, or None for a build that is one program."""
+    path = os.path.join(os.path.dirname(os.path.realpath(binary)), "fedora-updates-applet-panel")
+    return path if os.path.isfile(path) else None
+
+
 class Applet:
-    """One applet in the tray, and every process it starts from its own binary."""
+    """One applet in the tray, and every process it starts from its own programs."""
 
     def __init__(self, desktop, binary):
         self.desktop = desktop
         self.binary = os.path.realpath(binary)
+        self.programs = [self.binary, panel_of(binary)]
         self.log = f"{desktop.root}/applet.log"
         environment = dict(desktop.env, WAYLAND_DEBUG="client")
         desktop.spawn(["bwrap", "--dev-bind", "/", "/", "--die-with-parent",
@@ -306,7 +316,7 @@ class Applet:
         for entry in os.listdir("/proc"):
             if entry.isdigit():
                 try:
-                    if os.readlink(f"/proc/{entry}/exe") == self.binary:
+                    if os.readlink(f"/proc/{entry}/exe") in self.programs:
                         found.append(int(entry))
                 except OSError:
                     pass
@@ -408,7 +418,8 @@ def settle_on_disk(binary):
 
 
 def run(binary, options):
-    settle_on_disk(binary)
+    for program in filter(None, (binary, panel_of(binary))):
+        settle_on_disk(program)
     desktop = Desktop(options.packages, options.flatpaks)
     try:
         applet = Applet(desktop, binary)
@@ -452,14 +463,16 @@ def median(runs):
             for state in runs[0]}
 
 
-def report(names, results, sizes):
+def report(names, results, sizes, panel_sizes):
     width = max(12, *(len(name) for name in names))
     print(f"\n{'':34}" + "".join(f"{name:>{width + 2}}" for name in names))
 
     def row(label, values, unit):
         print(f"{label:34}" + "".join(f"{value + unit:>{width + 2}}" for value in values))
 
-    row("binary on disk", [f"{size / 1e6:.1f}" for size in sizes], " MB")
+    row("applet on disk", [f"{size / 1e6:.1f}" for size in sizes], " MB")
+    row("panel program on disk",
+        [f"{size / 1e6:.1f} MB" if size else "-" for size in panel_sizes], "")
     for state in results[0]:
         print(state)
         for key, label, unit in (("open_ms", "first frame after Show", " ms"),
@@ -488,7 +501,7 @@ def main():
     for tool in ("mutter", "bwrap", "dbus-daemon"):
         if not shutil.which(tool):
             raise SystemExit(f"{tool} is needed.")
-    names, results, sizes = [], [], []
+    names, results, sizes, panel_sizes = [], [], [], []
     for argument in options.binaries:
         label, _, binary = argument.rpartition("=")
         runs = []
@@ -498,7 +511,9 @@ def main():
         names.append(label or os.path.basename(binary))
         results.append(median(runs))
         sizes.append(os.path.getsize(binary))
-    report(names, results, sizes)
+        panel = panel_of(binary)
+        panel_sizes.append(panel and os.path.getsize(panel))
+    report(names, results, sizes, panel_sizes)
     if options.json:
         with open(options.json, "w") as file:
             json.dump(dict(zip(names, results)), file, indent=2)

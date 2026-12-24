@@ -266,3 +266,39 @@ hyperfine --shell=none --warmup 500 --runs 3000 \
 
 A variant is built with `CARGO_PROFILE_RELEASE_OPT_LEVEL=s` or `CARGO_PROFILE_RELEASE_PANIC=abort`
 and its own `CARGO_TARGET_DIR`.
+
+## Step 4: two programs
+
+Measured 2026-12-24, same machine. "Before" is commit d7082f9, one program for both. "After" is
+`fedora-updates-applet` and `fedora-updates-applet-panel`, so the applet, which runs all the time,
+holds no panel code and loads no windowing libraries.
+
+| Measure                                      | Before   | After    |
+| -------------------------------------------- | -------- | -------- |
+| Applet on disk                               | 24.5 MB  | 8.2 MB   |
+| Panel program on disk                        |          | 23.0 MB  |
+| Tray, idle, private dirty                    | 2.3 MB   | 1.8 MB   |
+| Tray, idle, PSS                              | 11.3 MB  | 6.9 MB   |
+| Tray, idle, RSS                              | 14.6 MB  | 9.8 MB   |
+| `--status` command, RSS                      | 9.3 MB   | 6.1 MB   |
+| Panel open, private dirty                    | 50.0 MB  | 49.6 MB  |
+| Panel open, PSS                              | 103.1 MB | 105.8 MB |
+| Panel open, RSS                              | 181.9 MB | 176.2 MB |
+| First frame, cold                            | 224 ms   | 223 ms   |
+| First frame, reopening                       | 214 ms   | 215 ms   |
+| CPU time for each scrolled frame             | 0.82 ms  | 0.80 ms  |
+| `cargo build --release` after an edit        | 99 s     | 97 s     |
+| `cargo test --release` after an edit         | 101 s    | 102 s    |
+
+- The first frames and the frame time are from `benchit/compare.py`, 9 rounds of 600 presses, the
+  other memory from `applet.py`, 3 runs. The panel-open rows add up both processes.
+- PSS with the panel open rises by about 3 MB: the two processes no longer share one file's code.
+- Together the programs take 31.3 MB on disk instead of 24.5.
+- A rebuild takes no longer: the two link steps run side by side.
+- The time of a frame is noisy: a 5-round run read 0.91 ms before and 0.99 ms after.
+
+```sh
+mkdir -p target/bench/previous    # holds the committed build's program or programs
+/usr/bin/python3 -I benchit/compare.py before=target/bench/previous/fedora-updates-applet \
+    after=target/release/fedora-updates-applet --rounds 9 --presses 600
+```

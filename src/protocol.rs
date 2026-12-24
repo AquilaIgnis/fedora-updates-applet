@@ -13,9 +13,6 @@ use crate::{
     updates::Updates,
 };
 
-/// Starts this program as the panel, talking over the socket on its standard input.
-pub const ARGUMENT: &str = "--panel";
-
 #[derive(Debug, PartialEq, Serialize, Deserialize)]
 pub enum ToPanel {
     /// The first message.

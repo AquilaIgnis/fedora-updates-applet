@@ -24,7 +24,7 @@ import time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 sys.dont_write_bytecode = True  # Keeps __pycache__ out of benchit/.
-from applet import Applet, Desktop, settle_on_disk  # noqa: E402
+from applet import Applet, Desktop, panel_of, settle_on_disk  # noqa: E402
 
 PAGE_UP, PAGE_DOWN = 0xFF55, 0xFF56
 # The start of a mapping in smaps: its permissions and, after the inode, its path.
@@ -34,11 +34,12 @@ MAPPINGS = ("binary code", "binary read-only", "binary data", "libraries",
 
 
 def drop_from_cache(binary):
-    """Pages some process has mapped stay."""
-    settle_on_disk(binary)
-    descriptor = os.open(binary, os.O_RDONLY)
-    os.posix_fadvise(descriptor, 0, 0, os.POSIX_FADV_DONTNEED)
-    os.close(descriptor)
+    """The applet and the panel program beside it. Pages some process has mapped stay."""
+    for program in filter(None, (binary, panel_of(binary))):
+        settle_on_disk(program)
+        descriptor = os.open(program, os.O_RDONLY)
+        os.posix_fadvise(descriptor, 0, 0, os.POSIX_FADV_DONTNEED)
+        os.close(descriptor)
 
 
 def resident(pid, binary):
@@ -88,7 +89,7 @@ def run(binary, options):
         first = applet.open()
         (panel,) = set(applet.pids()) - {idle}
         time.sleep(3)
-        opened = resident(panel, binary)
+        opened = resident(panel, panel_of(binary) or binary)
         frames, start = applet.frames(), cpu_ns(panel)
         for index in range(options.presses):
             desktop.press(PAGE_DOWN if (index // 25) % 2 == 0 else PAGE_UP)

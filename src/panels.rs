@@ -4,10 +4,8 @@
 use std::{
     io,
     net::Shutdown,
-    os::{
-        fd::OwnedFd,
-        unix::{net::UnixStream, process::CommandExt},
-    },
+    os::{fd::OwnedFd, unix::net::UnixStream},
+    path::PathBuf,
     process::Command,
     sync::mpsc,
     thread,
@@ -16,15 +14,20 @@ use std::{
 use async_channel::Sender;
 
 use crate::{
-    Event,
+    Event, programs,
     protocol::{self, FromPanel, ToPanel},
     settings::Settings,
 };
 
-/// Runs this same program as the panel, even if its file has since been replaced.
-pub fn command() -> Command {
-    let mut command = Command::new("/proc/self/exe");
-    command.arg0(env!("CARGO_PKG_NAME")).arg(protocol::ARGUMENT);
+/// Runs the panel program installed beside this one.
+pub fn command() -> io::Result<Command> {
+    programs::find(programs::PANEL).map(run)
+}
+
+/// Its one argument says which build is asking.
+fn run(program: PathBuf) -> Command {
+    let mut command = Command::new(program);
+    command.arg(programs::BUILD);
     command
 }
 
@@ -349,9 +352,9 @@ mod tests {
     }
 
     #[test]
-    fn the_panel_command_runs_this_program() {
-        let command = command();
-        assert_eq!(command.get_program(), "/proc/self/exe");
-        assert_eq!(command.get_args().collect::<Vec<_>>(), ["--panel"]);
+    fn the_panel_is_told_which_build_starts_it() {
+        let command = run(PathBuf::from("/opt/applet-panel"));
+        assert_eq!(command.get_program(), "/opt/applet-panel");
+        assert_eq!(command.get_args().collect::<Vec<_>>(), [programs::BUILD]);
     }
 }
