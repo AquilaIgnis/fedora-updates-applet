@@ -1,6 +1,6 @@
 [package]
 name = "fedora-updates-applet"
-version = "0.1.0"
+version = "1.0.0"
 edition = "2024"
 rust-version = "1.100"
 # `cargo run` rebuilds only the applet. `cargo build` is needed after changes to the panel.

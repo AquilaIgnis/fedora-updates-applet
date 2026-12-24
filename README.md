@@ -28,6 +28,33 @@ Start the daemon
 systemctl --user enable --now fedora-updates-applet.service
 ```
 
+# Build from source
+
+Install the build tools (needs Rust 1.100 or newer):
+
+```sh
+sudo dnf install git cargo gcc fontconfig-devel freetype-devel libxcb-devel libxkbcommon-devel libxkbcommon-x11-devel
+```
+
+Build and install:
+
+```sh
+git clone https://github.com/AquilaIgnis/fedora-updates-applet.git
+cd fedora-updates-applet
+cargo install --path . --locked
+```
+
+Start it now and at every login:
+
+```sh
+install -Dm644 -t ~/.config/systemd/user data/fedora-updates-applet.service
+systemctl --user daemon-reload
+systemctl --user enable --now fedora-updates-applet.service
+```
+
+If your window manager does not start `graphical-session.target`, add
+`~/.cargo/bin/fedora-updates-applet --daemon` to its autostart instead.
+
 # Dev
 
 ## Build
@@ -35,9 +62,9 @@ systemctl --user enable --now fedora-updates-applet.service
 Local tar
 
 ```bash
-tar -czf ~/rpmbuild/SOURCES/fedora-updates-applet-0.1.0.tar.gz \
+tar -czf ~/rpmbuild/SOURCES/fedora-updates-applet-1.0.0.tar.gz \
       --exclude=__pycache__ \
-      --transform 's,^,fedora-updates-applet-0.1.0/,' \
+      --transform 's,^,fedora-updates-applet-1.0.0/,' \
       Cargo.toml Cargo.lock build.rs src tests benchit data docs .github README.md License project.spec
 
 ```

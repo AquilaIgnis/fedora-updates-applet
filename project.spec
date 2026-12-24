@@ -1,7 +1,7 @@
 %bcond check 1
 
 Name:           fedora-updates-applet
-Version:        0.1.0
+Version:        1.0.0
 Release:        1%{?dist}
 Summary:        Tray applet that checks for package and Flatpak updates
 # The License file. The licenses of the crates linked in are listed in LICENSE.dependencies.
