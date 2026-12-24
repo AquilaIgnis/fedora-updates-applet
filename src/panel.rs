@@ -5,9 +5,10 @@ use std::{sync::Arc, time::Duration};
 
 use async_channel::Sender;
 use gpui::{
-    AsyncApp, Bounds, CursorStyle, FocusHandle, FontWeight, HoverListenerMode, KeyDownEvent,
-    MouseButton, Pixels, ScrollStrategy, Size, Subscription, UniformListScrollHandle, Window,
-    WindowBounds, WindowDecorations, WindowHandle, WindowKind, WindowOptions,
+    AsyncApp, Bounds, CursorStyle, Decorations, FocusHandle, FontWeight, HoverListenerMode,
+    KeyDownEvent, MouseButton, MouseDownEvent, Pixels, Point, ResizeEdge, ScrollStrategy, Size,
+    Subscription, UniformListScrollHandle, Window, WindowBounds, WindowDecorations, WindowHandle,
+    WindowKind, WindowOptions,
     accesskit::{Role, Toggled},
     div,
     layer_shell::{
@@ -51,6 +52,11 @@ const THEMES: [(&str, &str, Option<Theme>); 3] = [
     ("theme-dark", "Dark", Some(Theme::Dark)),
 ];
 const VISIBLE_ROWS: usize = 6;
+/// The size a full window asks for, and the least it shrinks to.
+const WINDOW: (f32, f32) = (720., 800.);
+const WINDOW_MIN: (f32, f32) = (WIDTH, 480.);
+/// How close to the border a press resizes a window that draws its own frame.
+const RESIZE_MARGIN: f32 = 6.;
 /// The tallest the panel gets, showing either updates or settings.
 const MAX_HEIGHT: f32 = (HEADER + 2. + COLUMNS + ROW * VISIBLE_ROWS as f32 + WARNING + FOOTER)
     .max(HEADER + 2. + SETTING * SETTING_ROWS + repos::MAX_HEIGHT);
@@ -73,6 +79,8 @@ fn panel_size(updates: &Updates, expanded: bool) -> Size<Pixels> {
 enum Placement {
     TopRight,
     Dialog,
+    /// An ordinary application window, only on request.
+    Window,
 }
 
 impl Placement {
@@ -84,6 +92,21 @@ impl Placement {
     }
 
     fn options(self, stays_open: bool, updates: &Updates, cx: &gpui::App) -> WindowOptions {
+        if self == Self::Window {
+            return WindowOptions {
+                app_id: Some(env!("CARGO_PKG_NAME").into()),
+                window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
+                    None,
+                    size(px(WINDOW.0), px(WINDOW.1)),
+                    cx,
+                ))),
+                window_min_size: Some(size(px(WINDOW_MIN.0), px(WINDOW_MIN.1))),
+                // Where the compositor offers no frame, the panel moves and resizes itself.
+                window_decorations: Some(WindowDecorations::Server),
+                titlebar: None,
+                ..Default::default()
+            };
+        }
         let (kind, bounds) = match self {
             // A parentless GPUI floating window is still a tileable Wayland toplevel.
             Self::TopRight => (
@@ -99,7 +122,7 @@ impl Placement {
                 Bounds::new(Default::default(), panel_size(updates, stays_open)),
             ),
             // Leave room to expand downwards after the compositor places the dialog.
-            Self::Dialog => (
+            Self::Dialog | Self::Window => (
                 WindowKind::Dialog,
                 Bounds::centered(None, size(px(WIDTH), px(MAX_HEIGHT)), cx),
             ),
@@ -126,7 +149,49 @@ pub async fn open(
     settings: Settings,
     cx: &AsyncApp,
 ) -> gpui::Result<WindowHandle<Panel>> {
-    let open_at = |placement: Placement| {
+    let placement = cx.update(|cx| Placement::preferred(cx.compositor_name()));
+    open_at(placement, stays_open, events, updates, settings, cx).await
+}
+
+/// Replaces `old` with a full window or the small panel, keeping the view and any
+/// authorization. A window cannot change its kind, so this opens another one.
+pub async fn switch(
+    old: WindowHandle<Panel>,
+    full: bool,
+    stays_open: bool,
+    events: Sender<Event>,
+    updates: Updates,
+    settings: Settings,
+    cx: &AsyncApp,
+) -> gpui::Result<WindowHandle<Panel>> {
+    let (carried, was_full) =
+        cx.update(|cx| old.update(cx, |panel, _, _| (panel.carried(), panel.is_window())))?;
+    // A second click can arrive after the first one was served.
+    if full == was_full {
+        return Ok(old);
+    }
+    let placement = match full {
+        true => Placement::Window,
+        false => cx.update(|cx| Placement::preferred(cx.compositor_name())),
+    };
+    let new = open_at(placement, stays_open || full, events, updates, settings, cx).await?;
+    // The new one first, so there is never no window, which would quit without a tray.
+    cx.update(|cx| {
+        new.update(cx, |panel, window, cx| panel.restore(carried, window, cx))?;
+        old.update(cx, |_, window, _| window.remove_window())
+    })?;
+    Ok(new)
+}
+
+async fn open_at(
+    placement: Placement,
+    stays_open: bool,
+    events: Sender<Event>,
+    updates: Updates,
+    settings: Settings,
+    cx: &AsyncApp,
+) -> gpui::Result<WindowHandle<Panel>> {
+    let open = |placement: Placement| {
         let options = cx.update(|cx| placement.options(stays_open, &updates, cx));
         let events = events.clone();
         let updates = updates.clone();
@@ -134,11 +199,18 @@ pub async fn open(
             cx.new(|cx| Panel::new(placement, stays_open, events, updates, settings, window, cx))
         })
     };
-    let placement = cx.update(|cx| Placement::preferred(cx.compositor_name()));
-    match open_at(placement).await {
-        Err(error) if error.is::<LayerShellNotSupportedError>() => open_at(Placement::Dialog).await,
+    match open(placement).await {
+        Err(error) if error.is::<LayerShellNotSupportedError>() => open(Placement::Dialog).await,
         result => result,
     }
+}
+
+/// What moves to the panel that replaces this one.
+struct Carried {
+    backend: Arc<dyn Backend>,
+    settings_open: bool,
+    /// COPR, other repositories, Flatpak.
+    collapsed: [bool; 3],
 }
 
 pub struct Panel {
@@ -157,6 +229,8 @@ pub struct Panel {
     backend: Arc<dyn Backend>,
     repos: repos::Repos,
     flatpak: flatpak::Section,
+    /// The repository rows a full window has space for. `None` in the small panel.
+    window_rows: Option<usize>,
     focus: FocusHandle,
     scroll: UniformListScrollHandle,
 }
@@ -193,8 +267,39 @@ impl Panel {
             backend: Arc::new(repo::System::default()),
             repos: Default::default(),
             flatpak: Default::default(),
+            window_rows: None,
             focus,
             scroll: UniformListScrollHandle::new(),
+        }
+    }
+
+    fn is_window(&self) -> bool {
+        self.placement == Placement::Window
+    }
+
+    fn carried(&self) -> Carried {
+        Carried {
+            backend: self.backend.clone(),
+            settings_open: self.settings_open,
+            collapsed: self.collapsed(),
+        }
+    }
+
+    fn restore(&mut self, carried: Carried, window: &mut Window, cx: &mut Context<Self>) {
+        self.backend = carried.backend;
+        self.set_collapsed(carried.collapsed);
+        self.settings_open = carried.settings_open;
+        if self.settings_open {
+            self.load_repos(window, cx);
+            self.load_remotes(window, cx);
+        }
+        self.resize(window, cx);
+    }
+
+    /// A change still running would lose its result with this panel.
+    fn switch_window(&self) {
+        if self.repos.busy.is_none() {
+            let _ = self.events.try_send(Event::FullWindow(!self.is_window()));
         }
     }
 
@@ -327,6 +432,7 @@ impl Panel {
             "escape" if self.settings_open => self.toggle_settings(window, cx),
             "escape" => window.remove_window(),
             "," if control && self.expanded() => self.toggle_settings(window, cx),
+            "f11" if !event.is_held => self.switch_window(),
             "right" | "space" | "enter" | "left"
                 if self.settings_open && self.repos.confirm.is_none() && !event.is_held =>
             {
@@ -347,13 +453,15 @@ impl Panel {
             "down" | "up" | "pagedown" | "pageup"
                 if !self.settings_open && !self.updates.packages.is_empty() =>
             {
-                let top = (-self.scroll.0.borrow().base_handle.offset().y / px(ROW)) as usize;
+                let handle = self.scroll.0.borrow().base_handle.clone();
+                let top = (-handle.offset().y / px(ROW)) as usize;
+                let page = ((handle.bounds().size.height / px(ROW)) as usize).max(1);
                 let last = self.updates.packages.len() - 1;
                 let next = match event.keystroke.key.as_str() {
                     "up" => top.saturating_sub(1),
-                    "pageup" => top.saturating_sub(VISIBLE_ROWS),
+                    "pageup" => top.saturating_sub(page),
                     "down" => top + 1,
-                    _ => top + VISIBLE_ROWS,
+                    _ => top + page,
                 };
                 self.scroll
                     .scroll_to_item_strict(next.min(last), ScrollStrategy::Top);
@@ -367,6 +475,12 @@ impl Panel {
         let (path, color) = icons::status(&self.updates);
         let palette = self.palette();
         let status_text = self.theme().status_text(&self.updates);
+        let (window_label, window_icon) = if self.is_window() {
+            ("Back to the small panel", icons::SHRINK)
+        } else {
+            ("Open as a window", icons::EXPAND)
+        };
+        let busy = self.repos.busy.is_some();
         let settings_label = if self.settings_open {
             "Close settings"
         } else {
@@ -386,7 +500,7 @@ impl Panel {
                     .flex_1()
                     .items_center()
                     .gap(px(13.))
-                    .when(self.placement == Placement::Dialog, |header| {
+                    .when(self.placement != Placement::TopRight, |header| {
                         header
                             .cursor(CursorStyle::OpenHand)
                             .on_mouse_down(MouseButton::Left, |_, window, _| {
@@ -428,6 +542,31 @@ impl Panel {
                                     .child(self.updates.summary()),
                             ),
                     ),
+            )
+            .child(
+                div()
+                    .id("full-window")
+                    .debug_selector(|| "full-window".into())
+                    .role(Role::Button)
+                    .aria_label(window_label)
+                    .aria_keyshortcuts("F11")
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .size(px(32.))
+                    .rounded(px(8.))
+                    .when(busy, |button| button.opacity(0.5))
+                    .when(!busy, |button| {
+                        button
+                            .cursor_pointer()
+                            .hover(|button| button.bg(rgb(palette.control_hover)))
+                    })
+                    .tooltip(move |_, cx| {
+                        cx.new(|_| Tip(format!("{window_label}  ·  F11"), palette))
+                            .into()
+                    })
+                    .child(glyph(window_icon, 17., palette.icon))
+                    .on_click(cx.listener(|this, _, _, _| this.switch_window())),
             )
             .child(
                 div()
@@ -641,6 +780,12 @@ impl Render for Panel {
             self.repos.confirm = None;
         }
         let palette = self.palette();
+        let full = self.is_window();
+        self.window_rows = full.then(|| self.rows_fitting(window.viewport_size().height));
+        // A compositor's own frame already has corners and a border.
+        let framed = !full;
+        let resizable_edges =
+            full && matches!(window.window_decorations(), Decorations::Client { .. });
         let desired = self.desired_size();
         // A Wayland configure can arrive after hover or package state has changed.
         // Commit the configured frame before requesting the current content size.
@@ -653,14 +798,24 @@ impl Render for Panel {
             .flex()
             .flex_col()
             .size_full()
-            .max_h(desired.height)
-            .rounded(px(RADIUS))
+            .when(!full, |panel| panel.max_h(desired.height))
+            .when(framed, |panel| {
+                panel
+                    .rounded(px(RADIUS))
+                    .border_1()
+                    .border_color(rgb(palette.border))
+            })
+            .when(resizable_edges, |panel| {
+                panel.on_mouse_down(MouseButton::Left, |event: &MouseDownEvent, window, _| {
+                    if let Some(edge) = resize_edge(event.position, window.viewport_size()) {
+                        window.start_window_resize(edge);
+                    }
+                })
+            })
             .font_family("Noto Sans")
             .overflow_hidden()
             .bg(rgb(palette.background))
             .text_color(rgb(palette.ink))
-            .border_1()
-            .border_color(rgb(palette.border))
             .hover_listener_mode(HoverListenerMode::InputModalityIndependent)
             .on_hover(cx.listener(|this, hovered: &bool, window, cx| {
                 this.hovered = *hovered;
@@ -671,11 +826,20 @@ impl Render for Panel {
             .on_key_down(cx.listener(Self::key_down))
             .child(self.header(cx))
             .when(self.expanded() && self.settings_open, |panel| {
-                panel
-                    .child(self.settings_view(cx))
-                    .child(self.repos_view(Kind::Copr, cx))
-                    .child(self.repos_view(Kind::External, cx))
-                    .child(self.flatpak_view(cx))
+                panel.child(
+                    // Scrolls when a window is too short for every section.
+                    div()
+                        .id("settings-view")
+                        .flex()
+                        .flex_col()
+                        .flex_1()
+                        .min_h_0()
+                        .overflow_y_scroll()
+                        .child(self.settings_view(cx))
+                        .child(self.repos_view(Kind::Copr, cx))
+                        .child(self.repos_view(Kind::External, cx))
+                        .child(self.flatpak_view(cx)),
+                )
             })
             .when(self.expanded() && !self.settings_open, |panel| {
                 panel
@@ -730,9 +894,31 @@ impl Render for Panel {
                                 .flex_1(),
                             )
                     })
+                    // Keeps the footer at the bottom of a window with nothing to list.
+                    .when(full && self.updates.packages.is_empty(), |panel| {
+                        panel.child(div().flex_1())
+                    })
                     .child(self.footer(cx))
             })
     }
+}
+
+/// The border or corner of the window under a press, if any.
+fn resize_edge(at: Point<Pixels>, window: Size<Pixels>) -> Option<ResizeEdge> {
+    let margin = px(RESIZE_MARGIN);
+    let (left, right) = (at.x < margin, at.x >= window.width - margin);
+    let (top, bottom) = (at.y < margin, at.y >= window.height - margin);
+    Some(match (left, right, top, bottom) {
+        (true, _, true, _) => ResizeEdge::TopLeft,
+        (_, true, true, _) => ResizeEdge::TopRight,
+        (true, _, _, true) => ResizeEdge::BottomLeft,
+        (_, true, _, true) => ResizeEdge::BottomRight,
+        (true, ..) => ResizeEdge::Left,
+        (_, true, ..) => ResizeEdge::Right,
+        (_, _, true, _) => ResizeEdge::Top,
+        (_, _, _, true) => ResizeEdge::Bottom,
+        _ => return None,
+    })
 }
 
 struct ScrollIndicator(u32);
@@ -1302,5 +1488,164 @@ mod tests {
         cx.simulate_click(refresh, Modifiers::default());
         cx.simulate_keystrokes("ctrl-r");
         assert!(rx.is_empty());
+    }
+
+    fn window_panel(cx: &mut TestAppContext, state: Updates) -> WindowHandle<Panel> {
+        let events = async_channel::unbounded().0;
+        cx.open_window(size(px(720.), px(800.)), |window, cx| {
+            let mut panel = Panel::new(
+                Placement::Window,
+                true,
+                events,
+                state,
+                Settings::default(),
+                window,
+                cx,
+            );
+            panel.backend = Arc::<repos::tests::Fake>::default();
+            panel
+        })
+    }
+
+    #[gpui::test]
+    fn a_full_window_is_an_ordinary_resizable_one(cx: &mut TestAppContext) {
+        let options = cx.update(|cx| Placement::Window.options(true, &sample(), cx));
+        assert_eq!(options.kind, WindowKind::Normal);
+        assert!(options.is_movable && options.is_resizable);
+        assert_eq!(options.window_decorations, Some(WindowDecorations::Server));
+        assert_eq!(options.window_min_size, Some(size(px(440.), px(480.))));
+    }
+
+    #[cfg(debug_assertions)]
+    #[gpui::test]
+    fn the_button_beside_the_gear_and_f11_switch_both_ways(cx: &mut TestAppContext) {
+        let (tx, rx) = async_channel::unbounded();
+        let handle = panel_with_events(cx, true, sample(), tx);
+        let mut cx = VisualTestContext::from_window(handle.into(), cx);
+        cx.run_until_parked();
+        let button = cx.debug_bounds("full-window").unwrap();
+        assert!(button.right() <= cx.debug_bounds("settings").unwrap().left());
+        click(&mut cx, "full-window");
+        cx.simulate_keystrokes("f11");
+        assert_eq!(rx.try_recv().unwrap(), Event::FullWindow(true));
+        assert_eq!(rx.try_recv().unwrap(), Event::FullWindow(true));
+
+        let handle = window_panel(&mut cx, sample());
+        handle
+            .update(&mut cx, |panel, _, _| {
+                let (tx, rx) = async_channel::unbounded();
+                panel.events = tx;
+                panel.switch_window();
+                assert_eq!(rx.try_recv().unwrap(), Event::FullWindow(false));
+                // Not while a repository change would lose its result.
+                panel.repos.busy = Some(Kind::Copr);
+                panel.switch_window();
+                assert!(rx.is_empty());
+            })
+            .unwrap();
+    }
+
+    #[cfg(debug_assertions)]
+    #[gpui::test]
+    fn a_full_window_fills_itself_and_never_collapses(cx: &mut TestAppContext) {
+        let handle = window_panel(cx, sample());
+        let mut cx = VisualTestContext::from_window(handle.into(), cx);
+        cx.run_until_parked();
+        cx.simulate_mouse_move(point(px(-10.), px(-10.)), None, Modifiers::default());
+        assert_eq!(window_size(&mut cx, handle), size(px(720.), px(800.)));
+        // More rows than the small panel's six, down to a footer at the bottom.
+        assert!(cx.debug_bounds("row-9").is_some());
+        assert!(cx.debug_bounds("refresh").unwrap().bottom() > px(760.));
+
+        // A page is what the window shows, not the panel's six rows.
+        cx.simulate_keystrokes("pagedown");
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("row-12").is_some());
+        assert!(cx.debug_bounds("row-6").is_none());
+
+        handle
+            .update(&mut cx, |panel, window, cx| {
+                panel.set_updates(Updates::default(), window, cx)
+            })
+            .unwrap();
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("refresh").unwrap().bottom() > px(760.));
+    }
+
+    #[gpui::test]
+    async fn switching_keeps_the_view_and_the_authorization(cx: &mut TestAppContext) {
+        let app = cx.update(|cx| cx.to_async());
+        let events = async_channel::unbounded().0;
+        let backend = Arc::<repos::tests::Fake>::default();
+        let small = layer_panel(cx, true, sample());
+        small
+            .update(cx, |panel, window, cx| {
+                panel.backend = backend.clone();
+                panel.toggle_settings(window, cx);
+                panel.toggle_repos(Kind::Copr, window, cx);
+            })
+            .unwrap();
+        cx.run_until_parked();
+
+        let mut current = small;
+        for (full, stays_open) in [(true, false), (false, true)] {
+            let next = switch(
+                current,
+                full,
+                stays_open,
+                events.clone(),
+                sample(),
+                Settings::default(),
+                &app,
+            )
+            .await
+            .unwrap();
+            cx.run_until_parked();
+            assert!(current.update(cx, |_, _, _| ()).is_err(), "Left open");
+            assert_eq!(cx.windows().len(), 1);
+            next.update(cx, |panel, _, _| {
+                assert_eq!(panel.is_window(), full);
+                assert!(panel.stays_open && panel.settings_open);
+                assert_eq!(panel.collapsed(), [true, false, true]);
+            })
+            .unwrap();
+            // Held by this test and the one panel, so the helper was never dropped.
+            assert_eq!(Arc::strong_count(&backend), 2);
+            current = next;
+        }
+
+        // A repeated request leaves the window alone.
+        let same = switch(
+            current,
+            false,
+            true,
+            events,
+            sample(),
+            Settings::default(),
+            &app,
+        )
+        .await
+        .unwrap();
+        assert_eq!(same, current);
+    }
+
+    #[test]
+    fn only_presses_at_the_border_resize() {
+        let window = size(px(720.), px(800.));
+        for (x, y, edge) in [
+            (0., 0., Some(ResizeEdge::TopLeft)),
+            (719., 0., Some(ResizeEdge::TopRight)),
+            (2., 799., Some(ResizeEdge::BottomLeft)),
+            (719., 799., Some(ResizeEdge::BottomRight)),
+            (2., 400., Some(ResizeEdge::Left)),
+            (718., 400., Some(ResizeEdge::Right)),
+            (300., 1., Some(ResizeEdge::Top)),
+            (300., 795., Some(ResizeEdge::Bottom)),
+            (6., 6., None),
+            (300., 400., None),
+        ] {
+            let found = resize_edge(point(px(x), px(y)), window);
+            assert_eq!(format!("{found:?}"), format!("{edge:?}"), "{x}, {y}");
+        }
     }
 }

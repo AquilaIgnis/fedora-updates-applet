@@ -1,8 +1,10 @@
 //! The repository sections of the settings view: COPR, and other third-party ones.
 
-use gpui::{Context, FontWeight, UniformListScrollHandle, Window, div, prelude::*, px, rgb};
+use gpui::{
+    Context, FontWeight, Pixels, UniformListScrollHandle, Window, div, prelude::*, px, rgb,
+};
 
-use super::{COLUMNS, Panel, ROW, ScrollIndicator, Tip, WARNING};
+use super::{COLUMNS, HEADER, Panel, ROW, SETTING, SETTING_ROWS, ScrollIndicator, Tip, WARNING};
 use crate::{
     Event,
     icons::{self, glyph},
@@ -19,8 +21,8 @@ pub(super) const MAX_HEIGHT: f32 = 2. * (COLUMNS + WARNING) + COLUMNS + ROW * SH
 
 /// Takes rows from whichever section has most until they fit. In order: COPR, other
 /// repositories, Flatpak.
-pub(super) fn share(mut wanted: [usize; 3]) -> [usize; 3] {
-    while wanted.iter().sum::<usize>() > SHARED {
+pub(super) fn share(mut wanted: [usize; 3], room: usize) -> [usize; 3] {
+    while wanted.iter().sum::<usize>() > room {
         // The last of equals gives way first.
         let largest = (0..wanted.len())
             .max_by_key(|&i| wanted[i])
@@ -85,10 +87,10 @@ struct Section {
 
 impl Section {
     /// Rows it would fill with the panel to itself. A message takes one.
-    fn wanted(&self) -> usize {
+    fn wanted(&self, most: usize) -> usize {
         match self.collapsed {
             true => 0,
-            false => self.list.as_ref().map_or(0, Vec::len).clamp(1, VISIBLE),
+            false => self.list.as_ref().map_or(0, Vec::len).clamp(1, most),
         }
     }
 
@@ -123,15 +125,41 @@ impl Repos {
 impl Panel {
     /// The rows each section shows, which shrink while others need room.
     fn section_rows(&self) -> [usize; 3] {
-        let [copr, external] = Kind::ALL.map(|kind| self.repos.section(kind).wanted());
-        share([copr, external, self.flatpak.wanted()])
+        // The small panel limits each list, a window only by its height.
+        let (most, room) = match self.window_rows {
+            Some(rows) => (usize::MAX, rows),
+            None => (VISIBLE, SHARED),
+        };
+        let [copr, external] = Kind::ALL.map(|kind| self.repos.section(kind).wanted(most));
+        share([copr, external, self.flatpak.wanted(most)], room)
+    }
+
+    fn errors(&self) -> usize {
+        Kind::ALL
+            .into_iter()
+            .filter(|&kind| self.repos.section(kind).error.is_some())
+            .count()
+    }
+
+    /// How many repository rows a window of this height holds, never fewer than the panel.
+    pub(super) fn rows_fitting(&self, height: Pixels) -> usize {
+        let fixed = HEADER + SETTING * SETTING_ROWS + COLUMNS * 3. + WARNING * self.errors() as f32;
+        (((f32::from(height) - fixed) / ROW).max(0.) as usize).max(SHARED)
+    }
+
+    pub(super) fn collapsed(&self) -> [bool; 3] {
+        let [copr, external] = Kind::ALL.map(|kind| self.repos.section(kind).collapsed);
+        [copr, external, self.flatpak.collapsed]
+    }
+
+    pub(super) fn set_collapsed(&mut self, [copr, external, flatpak]: [bool; 3]) {
+        self.repos.section_mut(Kind::Copr).collapsed = copr;
+        self.repos.section_mut(Kind::External).collapsed = external;
+        self.flatpak.collapsed = flatpak;
     }
 
     pub(super) fn sections_height(&self) -> f32 {
-        let errors = Kind::ALL
-            .into_iter()
-            .filter(|&kind| self.repos.section(kind).error.is_some())
-            .count();
+        let errors = self.errors();
         let rows: usize = self.section_rows().iter().sum();
         COLUMNS * 3. + WARNING * errors as f32 + ROW * rows as f32
     }
@@ -842,5 +870,23 @@ pub(super) mod tests {
         click(&mut cx, "external-header");
         assert!(cx.debug_bounds("external-toggle-0").is_none());
         assert!(cx.debug_bounds("repo-toggle-0").is_some());
+    }
+
+    #[gpui::test]
+    fn a_window_shows_as_many_rows_as_it_has_room_for(cx: &mut TestAppContext) {
+        let (handle, mut cx, _rx) = open(cx, true, both(11, 7));
+        cx.simulate_keystrokes("ctrl-,");
+        cx.run_until_parked();
+        handle
+            .update(&mut cx, |panel, _, _| {
+                assert_eq!(panel.section_rows(), [3, 3, 0]);
+                panel.window_rows = Some(panel.rows_fitting(gpui::px(1400.)));
+                assert_eq!(panel.section_rows(), [11, 7, 0]);
+                panel.window_rows = Some(panel.rows_fitting(gpui::px(800.)));
+                assert_eq!(panel.section_rows(), [5, 4, 0]);
+                // A short window scrolls instead of showing less than the panel does.
+                assert_eq!(panel.rows_fitting(gpui::px(300.)), 6);
+            })
+            .unwrap();
     }
 }

@@ -2,7 +2,7 @@
 
 use gpui::{Context, FontWeight, UniformListScrollHandle, Window, div, prelude::*, px, rgb};
 
-use super::{COLUMNS, Panel, RADIUS, ROW, ScrollIndicator, Tip, repos::VISIBLE};
+use super::{COLUMNS, Panel, RADIUS, ROW, ScrollIndicator, Tip};
 use crate::{
     flatpak::Remote,
     icons::{self, glyph},
@@ -14,7 +14,7 @@ pub(super) struct Section {
     /// `None` until a listing finishes.
     remotes: Option<Result<Vec<Remote>, String>>,
     /// Starts collapsed, so Flatpak is not run for someone who never opens it.
-    collapsed: bool,
+    pub collapsed: bool,
     scroll: UniformListScrollHandle,
 }
 
@@ -37,10 +37,10 @@ impl Section {
     }
 
     /// Rows it would fill with the panel to itself. A message takes one.
-    pub fn wanted(&self) -> usize {
+    pub fn wanted(&self, most: usize) -> usize {
         match self.collapsed {
             true => 0,
-            false => self.count().clamp(1, VISIBLE),
+            false => self.count().clamp(1, most),
         }
     }
 }
@@ -141,7 +141,9 @@ impl Panel {
                     .border_t_1()
                     .border_color(rgb(palette.line))
                     // The last section reaches the panel's rounded corners.
-                    .when(!open, |header| header.rounded_b(px(RADIUS - 1.)))
+                    .when(!open && !self.is_window(), |header| {
+                        header.rounded_b(px(RADIUS - 1.))
+                    })
                     .text_size(px(12.))
                     .text_color(rgb(palette.header_text))
                     .font_weight(FontWeight::SEMIBOLD)
@@ -314,11 +316,11 @@ mod tests {
     #[test]
     fn three_sections_share_six_rows() {
         use super::super::repos::share;
-        assert_eq!(share([5, 5, 5]), [2, 2, 2]);
-        assert_eq!(share([5, 5, 0]), [3, 3, 0]);
-        assert_eq!(share([5, 2, 0]), [4, 2, 0]);
-        assert_eq!(share([1, 5, 0]), [1, 5, 0]);
-        assert_eq!(share([1, 1, 4]), [1, 1, 4]);
+        assert_eq!(share([5, 5, 5], 6), [2, 2, 2]);
+        assert_eq!(share([5, 5, 0], 6), [3, 3, 0]);
+        assert_eq!(share([5, 2, 0], 6), [4, 2, 0]);
+        assert_eq!(share([1, 5, 0], 6), [1, 5, 0]);
+        assert_eq!(share([1, 1, 4], 6), [1, 1, 4]);
     }
 
     #[cfg(debug_assertions)]

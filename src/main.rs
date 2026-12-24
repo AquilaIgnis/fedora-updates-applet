@@ -37,6 +37,8 @@ enum Event {
     ReposChanged,
     /// Flatpak checks were turned on or off.
     FlatpakChanged,
+    /// Moves the UI into a normal window, or back to the small panel.
+    FullWindow(bool),
     Quit,
 }
 
@@ -268,6 +270,25 @@ async fn run(window_only: bool, cx: &mut AsyncApp) {
                     let _ = handle.update(cx, |panel, window, cx| {
                         panel.set_settings(settings, window, cx);
                     });
+                }
+                continue;
+            }
+            Event::FullWindow(full) => {
+                if let Some(old) = window {
+                    let switched = panel::switch(
+                        old,
+                        full,
+                        tray.is_some(),
+                        events.clone(),
+                        updates.clone(),
+                        settings,
+                        cx,
+                    )
+                    .await;
+                    match switched {
+                        Ok(handle) => window = Some(handle),
+                        Err(error) => eprintln!("Could not switch windows ({error:#})."),
+                    }
                 }
                 continue;
             }
