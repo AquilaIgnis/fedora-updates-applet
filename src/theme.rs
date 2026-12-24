@@ -23,6 +23,9 @@ pub struct Palette {
     pub version: u32,
     pub package_icon: u32,
     pub scroll_thumb: u32,
+    pub switch_off: u32,
+    /// Behind white text on destructive buttons.
+    pub danger: u32,
     pub tip_background: u32,
     pub tip_text: u32,
 }
@@ -44,6 +47,8 @@ const LIGHT: Palette = Palette {
     version: 0x344b6a,
     package_icon: 0x7586a1,
     scroll_thumb: 0xb3c2d9,
+    switch_off: 0xb3c2d9,
+    danger: 0xb3261e,
     tip_background: 0x192338,
     tip_text: 0xffffff,
 };
@@ -65,6 +70,8 @@ const DARK: Palette = Palette {
     version: 0xbccbe3,
     package_icon: 0x8494b0,
     scroll_thumb: 0x48566e,
+    switch_off: 0x48566e,
+    danger: 0xc4392f,
     tip_background: 0xe7ecf5,
     tip_text: 0x171c26,
 };
@@ -162,6 +169,8 @@ mod tests {
                 (p.version, p.row_hover),
                 (p.warning_text, p.warning_background),
                 (0xffffff, p.accent),
+                (0xffffff, p.danger),
+                (p.warning_text, p.background),
                 (p.tip_text, p.tip_background),
             ];
             for (text, background) in pairs {

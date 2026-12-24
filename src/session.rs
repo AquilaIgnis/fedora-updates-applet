@@ -1,0 +1,142 @@
+//! The unprivileged end of the pipe to the root helper.
+
+use std::{
+    io::{BufRead, BufReader, Write},
+    process::{Child, ChildStdin, ChildStdout, Command, Stdio},
+};
+
+use crate::helper;
+
+#[derive(Debug, PartialEq)]
+pub enum Failure {
+    /// The helper is still running and said why it did not do it.
+    Refused(String),
+    Lost,
+}
+
+pub struct Session {
+    child: Child,
+    input: Option<ChildStdin>,
+    output: BufReader<ChildStdout>,
+}
+
+impl Session {
+    /// Runs this same program as root in helper mode.
+    pub fn pkexec() -> Result<Command, String> {
+        let program = std::env::current_exe()
+            .map_err(|error| format!("Could not locate the applet: {error}"))?;
+        let mut command = Command::new("/usr/bin/pkexec");
+        command
+            .arg("--disable-internal-agent")
+            .arg(program)
+            .arg(helper::ARGUMENT);
+        Ok(command)
+    }
+
+    /// Waits for the helper to report ready, which is after the user authenticates.
+    pub fn start(mut command: Command) -> Result<Self, String> {
+        let mut child = command
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .map_err(|error| format!("Could not start pkexec: {error}"))?;
+        let input = child.stdin.take();
+        let mut output = BufReader::new(child.stdout.take().expect("stdout is piped"));
+        let mut line = String::new();
+        if output.read_line(&mut line).is_ok() && line == "ready\n" {
+            return Ok(Self {
+                child,
+                input,
+                output,
+            });
+        }
+        drop((input, output));
+        Err(match child.wait().ok().and_then(|status| status.code()) {
+            Some(126) => "Authorization was cancelled.",
+            Some(127) => "Not authorized. Check that a polkit agent is running.",
+            _ => "Could not start the privileged helper.",
+        }
+        .into())
+    }
+
+    pub fn request(&mut self, line: &str) -> Result<(), Failure> {
+        let input = self.input.as_mut().ok_or(Failure::Lost)?;
+        writeln!(input, "{line}")
+            .and_then(|()| input.flush())
+            .map_err(|_| Failure::Lost)?;
+        let mut reply = String::new();
+        self.output
+            .read_line(&mut reply)
+            .map_err(|_| Failure::Lost)?;
+        match reply.strip_suffix('\n') {
+            Some("ok") => Ok(()),
+            Some(reply) => match reply.strip_prefix("error ") {
+                Some(reason) => Err(Failure::Refused(reason.into())),
+                None => Err(Failure::Lost),
+            },
+            None => Err(Failure::Lost),
+        }
+    }
+}
+
+impl Drop for Session {
+    fn drop(&mut self) {
+        // Closing its input is what tells the helper to exit.
+        self.input.take();
+        let _ = self.child.wait();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+
+    fn shell(script: &str) -> Command {
+        let mut command = Command::new("/bin/sh");
+        command.args(["-c", script]);
+        command
+    }
+
+    fn failure(script: &str) -> String {
+        Session::start(shell(script)).err().unwrap()
+    }
+
+    #[test]
+    fn pkexec_runs_this_binary_as_the_helper() {
+        let command = Session::pkexec().unwrap();
+        assert_eq!(command.get_program(), "/usr/bin/pkexec");
+        let args: Vec<_> = command.get_args().collect();
+        assert_eq!(args[0], "--disable-internal-agent");
+        assert_eq!(args[1], std::env::current_exe().unwrap().as_os_str());
+        assert_eq!(args[2], "--helper");
+    }
+
+    #[test]
+    fn cancelled_and_refused_authorization_are_explained() {
+        assert!(failure("exit 126").contains("cancelled"));
+        assert!(failure("exit 127").contains("Not authorized"));
+        assert!(failure("echo nonsense").contains("Could not start"));
+    }
+
+    #[test]
+    fn replies_are_reported_and_dropping_the_session_ends_the_helper() {
+        let marker = std::env::temp_dir().join(format!("applet-session-{}", std::process::id()));
+        let mut command = shell(
+            "echo ready; read a; echo ok; read b; echo 'error no such repo'; \
+             read c; echo garbage; while read d; do :; done; : > \"$0\"",
+        );
+        command.arg(&marker);
+        let mut session = Session::start(command).unwrap();
+        assert_eq!(session.request("one"), Ok(()));
+        assert_eq!(
+            session.request("two"),
+            Err(Failure::Refused("no such repo".into()))
+        );
+        assert_eq!(session.request("three"), Err(Failure::Lost));
+        assert!(!marker.exists());
+        drop(session);
+        assert!(marker.exists(), "The helper must see the end of its input");
+        fs::remove_file(marker).unwrap();
+    }
+}

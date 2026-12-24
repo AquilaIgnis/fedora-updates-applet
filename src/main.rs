@@ -1,6 +1,9 @@
+mod copr;
 mod dnf;
+mod helper;
 mod icons;
 mod panel;
+mod session;
 mod settings;
 mod theme;
 mod tray;
@@ -26,11 +29,16 @@ enum Event {
     Check { refresh: bool },
     SaveSettings(Settings),
     Checked(dnf::Report),
+    ReposChanged,
     Quit,
 }
 
 fn main() -> ExitCode {
-    let mut args = env::args_os().skip(1);
+    let mut args = env::args_os().skip(1).peekable();
+    // Started by pkexec as root, with no display of its own.
+    if args.peek().is_some_and(|arg| arg == helper::ARGUMENT) {
+        return helper::run();
+    }
     let window_only = match (args.next().as_deref(), args.next()) {
         (None, None) => false,
         (Some(arg), None) if arg == "--window" => true,
@@ -69,9 +77,23 @@ fn start_check(refresh: bool, events: Sender<Event>, cx: &AsyncApp) {
     .detach();
 }
 
+/// Starts a check now, or remembers to run one after the check already in flight.
+fn request_recheck(updates: &mut Updates, queued: &mut bool) -> bool {
+    let start = updates.begin();
+    *queued = !start;
+    start
+}
+
+/// Records a result and says whether a queued check should start.
+fn finish_check(updates: &mut Updates, queued: &mut bool, report: dnf::Report) -> bool {
+    updates.finish(report);
+    std::mem::take(queued) && updates.begin()
+}
+
 async fn run(window_only: bool, cx: &mut AsyncApp) {
     let (events, inbox) = async_channel::unbounded();
     let mut updates = Updates::default();
+    let mut recheck_queued = false;
     let settings_path = Settings::path();
     let mut settings = Settings::default();
     if let Some(path) = &settings_path {
@@ -141,7 +163,17 @@ async fn run(window_only: bool, cx: &mut AsyncApp) {
                 }
                 start_check(refresh, events.clone(), cx);
             }
-            Event::Checked(result) => updates.finish(result),
+            Event::Checked(result) => {
+                if finish_check(&mut updates, &mut recheck_queued, result) {
+                    start_check(false, events.clone(), cx);
+                }
+            }
+            Event::ReposChanged => {
+                if !request_recheck(&mut updates, &mut recheck_queued) {
+                    continue;
+                }
+                start_check(false, events.clone(), cx);
+            }
             Event::SaveSettings(changed) => {
                 // Kept in memory too, so a reopened panel uses it even if saving fails.
                 settings = changed;
@@ -191,6 +223,21 @@ fn schedule_checks(events: Sender<Event>, cx: &AsyncApp) {
 mod tests {
     use super::*;
     use gpui::TestAppContext;
+
+    #[test]
+    fn a_repository_change_during_a_check_runs_another_one_afterwards() {
+        let done = || dnf::Report::Complete(Vec::new());
+        let mut updates = Updates::default();
+        let mut queued = false;
+        // The startup check is still running.
+        assert!(!request_recheck(&mut updates, &mut queued));
+        assert!(finish_check(&mut updates, &mut queued, done()));
+        assert!(updates.checking());
+        assert!(!finish_check(&mut updates, &mut queued, done()));
+
+        assert!(request_recheck(&mut updates, &mut queued));
+        assert!(!finish_check(&mut updates, &mut queued, done()));
+    }
 
     #[gpui::test]
     fn automatic_checks_repeat_without_forcing_a_refresh(cx: &mut TestAppContext) {

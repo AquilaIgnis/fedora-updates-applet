@@ -1,3 +1,7 @@
+mod repos;
+
+use std::sync::Arc;
+
 use async_channel::Sender;
 use gpui::{
     AsyncApp, Bounds, CursorStyle, FocusHandle, FontWeight, HoverListenerMode, KeyDownEvent,
@@ -14,6 +18,7 @@ use gpui::{
 
 use crate::{
     Event,
+    copr::{self, Backend},
     dnf::{Package, repo_label},
     icons::{self, glyph},
     settings::{Settings, Theme},
@@ -136,6 +141,9 @@ pub struct Panel {
     stays_open: bool,
     settings_open: bool,
     hovered: bool,
+    /// Owned by the panel, so closing it gives up any root authorization.
+    backend: Arc<dyn Backend>,
+    repos: repos::Repos,
     focus: FocusHandle,
     scroll: UniformListScrollHandle,
 }
@@ -169,18 +177,21 @@ impl Panel {
             stays_open,
             settings_open: false,
             hovered: false,
+            backend: Arc::new(copr::System::default()),
+            repos: Default::default(),
             focus,
             scroll: UniformListScrollHandle::new(),
         }
     }
 
     fn expanded(&self) -> bool {
-        self.stays_open || self.hovered
+        // The pointer leaves for the password dialog, which must not collapse the panel.
+        self.stays_open || self.hovered || (self.settings_open && self.repos.busy)
     }
 
     fn desired_size(&self) -> Size<Pixels> {
         if self.expanded() && self.settings_open {
-            size(px(WIDTH), px(HEADER + 2. + SETTING))
+            size(px(WIDTH), px(HEADER + 2. + SETTING + self.repos.height()))
         } else {
             panel_size(&self.updates, self.expanded())
         }
@@ -207,11 +218,16 @@ impl Panel {
     pub fn show_list(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.stays_open = true;
         self.settings_open = false;
+        self.repos.confirm = None;
         self.resize(window, cx);
     }
 
     fn toggle_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.settings_open = !self.settings_open;
+        self.repos.confirm = None;
+        if self.settings_open {
+            self.load_repos(window, cx);
+        }
         self.resize(window, cx);
     }
 
@@ -251,13 +267,19 @@ impl Panel {
     fn key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let control = event.keystroke.modifiers.control;
         match event.keystroke.key.as_str() {
+            "escape" if self.repos.confirm.is_some() => {
+                self.repos.confirm = None;
+                cx.notify();
+            }
             "escape" if self.settings_open => self.toggle_settings(window, cx),
             "escape" => window.remove_window(),
             "," if control && self.expanded() => self.toggle_settings(window, cx),
-            "right" | "space" | "enter" if self.settings_open && !event.is_held => {
-                self.step_theme(1, cx)
+            "right" | "space" | "enter" | "left"
+                if self.settings_open && self.repos.confirm.is_none() && !event.is_held =>
+            {
+                let back = event.keystroke.key == "left";
+                self.step_theme(if back { THEMES.len() - 1 } else { 1 }, cx)
             }
-            "left" if self.settings_open && !event.is_held => self.step_theme(THEMES.len() - 1, cx),
             "r" if control => self.refresh(),
             "down" | "up" | "pagedown" | "pageup"
                 if !self.settings_open && !self.updates.packages.is_empty() =>
@@ -519,6 +541,7 @@ impl Render for Panel {
         // Leaving a hover panel also leaves settings, so the next hover shows updates.
         if !self.expanded() {
             self.settings_open = false;
+            self.repos.confirm = None;
         }
         let palette = self.theme().palette();
         let desired = self.desired_size();
@@ -551,7 +574,9 @@ impl Render for Panel {
             .on_key_down(cx.listener(Self::key_down))
             .child(self.header(cx))
             .when(self.expanded() && self.settings_open, |panel| {
-                panel.child(self.settings_view(cx))
+                panel
+                    .child(self.settings_view(cx))
+                    .child(self.repos_view(cx))
             })
             .when(self.expanded() && !self.settings_open, |panel| {
                 panel
@@ -739,14 +764,14 @@ mod tests {
         panel_with_events(cx, stays_open, state, events)
     }
 
-    fn panel_with_events(
+    pub(super) fn panel_with_events(
         cx: &mut TestAppContext,
         stays_open: bool,
         state: Updates,
         events: Sender<Event>,
     ) -> WindowHandle<Panel> {
         cx.open_window(panel_size(&state, stays_open), |window, cx| {
-            Panel::new(
+            let mut panel = Panel::new(
                 Placement::TopRight,
                 stays_open,
                 events,
@@ -754,7 +779,9 @@ mod tests {
                 Settings::default(),
                 window,
                 cx,
-            )
+            );
+            panel.backend = Arc::<repos::tests::Fake>::default();
+            panel
         })
     }
 
@@ -840,7 +867,7 @@ mod tests {
     }
 
     fn settings_size() -> Size<Pixels> {
-        size(px(WIDTH), px(136.))
+        size(px(WIDTH), px(222.))
     }
 
     #[cfg(debug_assertions)]
