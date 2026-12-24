@@ -1,3 +1,4 @@
+mod config;
 mod copr;
 mod dnf;
 mod helper;
@@ -9,25 +10,24 @@ mod theme;
 mod tray;
 mod updates;
 
-use std::{env, process::ExitCode, time::Duration};
+use std::{env, path::Path, process::ExitCode, time::Duration};
 
 use async_channel::Sender;
-use gpui::{AppContext, AsyncApp, QuitMode, WindowHandle};
+use gpui::{AppContext, AsyncApp, QuitMode, Task, WindowHandle};
 use ksni::TrayMethods;
 
 use panel::Panel;
-use settings::Settings;
+use settings::{Change, Settings};
 use tray::Indicator;
 use updates::Updates;
-
-const INTERVAL: Duration = Duration::from_secs(30 * 60);
 
 #[derive(Debug, PartialEq)]
 enum Event {
     Show,
     TrayLost,
     Check { refresh: bool },
-    SaveSettings(Settings),
+    Save(Change),
+    ReloadSettings,
     Checked(dnf::Report),
     ReposChanged,
     Quit,
@@ -44,7 +44,7 @@ fn main() -> ExitCode {
         (Some(arg), None) if arg == "--window" => true,
         (Some(arg), None) if arg == "-h" || arg == "--help" => {
             println!(
-                "Usage: updateApplet [--window]\n\nCheck Fedora packages at startup and every 30 minutes.\nUse --window to skip the tray and show the hover panel directly."
+                "Usage: updateApplet [--window]\n\nCheck Fedora packages at startup and then every check_interval (30m by default).\nUse --window to skip the tray and show the hover panel directly."
             );
             return ExitCode::SUCCESS;
         }
@@ -90,18 +90,49 @@ fn finish_check(updates: &mut Updates, queued: &mut bool, report: dnf::Report) -
     std::mem::take(queued) && updates.begin()
 }
 
+/// Picks up hand edits. Keeps the current settings if the file cannot be read.
+fn reload(path: Option<&Path>, current: Settings) -> Settings {
+    path.and_then(|path| {
+        Settings::load(path)
+            .inspect_err(|error| eprintln!("Could not read settings ({error})."))
+            .ok()
+    })
+    .unwrap_or(current)
+}
+
+/// The repeating update check. Dropping it stops the checks.
+struct Timer {
+    interval: Duration,
+    _task: Task<()>,
+}
+
+impl Timer {
+    fn start(interval: Duration, events: Sender<Event>, cx: &AsyncApp) -> Self {
+        Self {
+            interval,
+            _task: schedule_checks(interval, events, cx),
+        }
+    }
+
+    /// Restarts only on a change, so rereading settings does not postpone the next check.
+    fn set(&mut self, interval: Duration, events: &Sender<Event>, cx: &AsyncApp) {
+        if interval != self.interval {
+            *self = Self::start(interval, events.clone(), cx);
+        }
+    }
+}
+
 async fn run(window_only: bool, cx: &mut AsyncApp) {
     let (events, inbox) = async_channel::unbounded();
     let mut updates = Updates::default();
     let mut recheck_queued = false;
     let settings_path = Settings::path();
-    let mut settings = Settings::default();
-    if let Some(path) = &settings_path {
-        if let Err(error) = Settings::create_directory(path) {
-            eprintln!("Could not create the config directory ({error}).");
-        }
-        settings = Settings::load(path);
+    if let Some(path) = &settings_path
+        && let Err(error) = config::create_directory(path)
+    {
+        eprintln!("Could not create the config directory ({error}).");
     }
+    let mut settings = reload(settings_path.as_deref(), Settings::default());
     let mut window: Option<WindowHandle<Panel>> = None;
     let mut tray = if window_only {
         None
@@ -117,7 +148,7 @@ async fn run(window_only: bool, cx: &mut AsyncApp) {
         let _ = events.try_send(Event::TrayLost);
     }
     start_check(false, events.clone(), cx);
-    schedule_checks(events.clone(), cx);
+    let mut timer = Timer::start(settings.check_interval, events.clone(), cx);
 
     while let Ok(event) = inbox.recv().await {
         match event {
@@ -126,9 +157,12 @@ async fn run(window_only: bool, cx: &mut AsyncApp) {
                     tray = None;
                     cx.update(|cx| cx.set_quit_mode(QuitMode::LastWindowClosed));
                 }
+                settings = reload(settings_path.as_deref(), settings);
+                timer.set(settings.check_interval, &events, cx);
                 if let Some(handle) = window
                     && handle
                         .update(cx, |panel, window, cx| {
+                            panel.set_settings(settings, window, cx);
                             if event == Event::Show {
                                 panel.show_list(window, cx);
                             }
@@ -174,16 +208,27 @@ async fn run(window_only: bool, cx: &mut AsyncApp) {
                 }
                 start_check(false, events.clone(), cx);
             }
-            Event::SaveSettings(changed) => {
-                // Kept in memory too, so a reopened panel uses it even if saving fails.
-                settings = changed;
+            Event::Save(change) => {
+                // Applied in memory first, so it holds even if saving fails.
+                change.apply(&mut settings);
                 match &settings_path {
                     Some(path) => {
-                        if let Err(error) = settings.save(path) {
+                        if let Err(error) = change.save(path) {
                             eprintln!("Could not save settings ({error}).");
                         }
                     }
                     None => eprintln!("Could not save settings (no config directory)."),
+                }
+                timer.set(settings.check_interval, &events, cx);
+                continue;
+            }
+            Event::ReloadSettings => {
+                settings = reload(settings_path.as_deref(), settings);
+                timer.set(settings.check_interval, &events, cx);
+                if let Some(handle) = window {
+                    let _ = handle.update(cx, |panel, window, cx| {
+                        panel.set_settings(settings, window, cx);
+                    });
                 }
                 continue;
             }
@@ -207,16 +252,15 @@ async fn run(window_only: bool, cx: &mut AsyncApp) {
     cx.update(|cx| cx.quit());
 }
 
-fn schedule_checks(events: Sender<Event>, cx: &AsyncApp) {
+fn schedule_checks(interval: Duration, events: Sender<Event>, cx: &AsyncApp) -> Task<()> {
     cx.spawn(async move |cx| {
         loop {
-            cx.background_executor().timer(INTERVAL).await;
+            cx.background_executor().timer(interval).await;
             if events.try_send(Event::Check { refresh: false }).is_err() {
                 break;
             }
         }
     })
-    .detach();
 }
 
 #[cfg(test)]
@@ -240,17 +284,31 @@ mod tests {
     }
 
     #[gpui::test]
-    fn automatic_checks_repeat_without_forcing_a_refresh(cx: &mut TestAppContext) {
+    fn automatic_checks_repeat_at_the_interval_without_forcing_a_refresh(cx: &mut TestAppContext) {
         let (tx, rx) = async_channel::unbounded();
-        schedule_checks(tx, &cx.update(|cx| cx.to_async()));
-        cx.run_until_parked();
+        let app = cx.update(|cx| cx.to_async());
+        let mut timer = Timer::start(settings::DEFAULT_INTERVAL, tx.clone(), &app);
+        let wait = |seconds| {
+            cx.run_until_parked();
+            cx.executor().advance_clock(Duration::from_secs(seconds));
+            cx.run_until_parked();
+            rx.try_recv().ok()
+        };
+        let check = Some(Event::Check { refresh: false });
         for _ in 0..2 {
-            cx.executor().advance_clock(Duration::from_secs(1799));
-            cx.run_until_parked();
-            assert!(rx.is_empty());
-            cx.executor().advance_clock(Duration::from_secs(1));
-            cx.run_until_parked();
-            assert_eq!(rx.try_recv().unwrap(), Event::Check { refresh: false });
+            assert_eq!(wait(1799), None);
+            assert_eq!(wait(1), check);
         }
+
+        // Rereading an unchanged interval does not restart the countdown.
+        assert_eq!(wait(1000), None);
+        timer.set(settings::DEFAULT_INTERVAL, &tx, &app);
+        assert_eq!(wait(800), check);
+
+        // A new interval replaces the old timer.
+        timer.set(Duration::from_secs(600), &tx, &app);
+        assert_eq!(wait(599), None);
+        assert_eq!(wait(1), check);
+        assert_eq!(wait(600), check);
     }
 }

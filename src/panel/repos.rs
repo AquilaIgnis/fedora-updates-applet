@@ -10,7 +10,7 @@ use crate::{
 };
 use gpui::accesskit::{Role, Toggled};
 
-const VISIBLE: usize = 5;
+pub(super) const VISIBLE: usize = 5;
 
 #[derive(Default)]
 pub(super) struct Repos {
@@ -99,7 +99,7 @@ impl Panel {
     }
 
     pub(super) fn repos_view(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let palette = self.theme().palette();
+        let palette = self.palette();
         let count = self.repos.list.as_ref().map_or(0, Vec::len);
         let empty = match (&self.repos.list, &self.repos.error) {
             (Some(_), _) => "No COPR repositories",
@@ -139,7 +139,7 @@ impl Panel {
                     .bg(rgb(palette.column_header))
                     .when(last, |header| header.rounded_b(px(RADIUS - 1.)))
                     .text_size(px(12.))
-                    .text_color(rgb(palette.muted))
+                    .text_color(rgb(palette.header_text))
                     .font_weight(FontWeight::SEMIBOLD)
                     .cursor_pointer()
                     .hover(|header| header.text_color(rgb(palette.ink)))
@@ -148,7 +148,7 @@ impl Panel {
                             .flex()
                             .items_center()
                             .gap(px(6.))
-                            .child(glyph(chevron, 14., palette.muted))
+                            .child(glyph(chevron, 14., palette.header_text))
                             .child(title),
                     )
                     .when(self.repos.busy, |header| header.child("Working…"))
@@ -202,7 +202,7 @@ impl Panel {
 
     fn repo_row(&self, index: usize, cx: &mut Context<Self>) -> Option<impl IntoElement + use<>> {
         let repo = self.repos.list.as_ref()?.get(index)?.clone();
-        let palette = self.theme().palette();
+        let palette = self.palette();
         let busy = self.repos.busy;
         let confirming = self.repos.confirm.as_ref() == Some(&repo.id);
         let (status, status_color) = match (confirming, repo.enabled) {
@@ -266,7 +266,7 @@ impl Panel {
                     button("repo-cancel")
                         .px(px(12.))
                         .text_size(px(13.))
-                        .bg(rgb(palette.control_hover))
+                        .bg(rgb(palette.cancel_button))
                         .child("Cancel")
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.repos.confirm = None;
@@ -279,7 +279,7 @@ impl Panel {
                         .text_size(px(13.))
                         .font_weight(FontWeight::SEMIBOLD)
                         .bg(rgb(palette.danger))
-                        .text_color(rgb(0xffffff))
+                        .text_color(rgb(palette.on_danger))
                         .child("Delete")
                         .on_click(cx.listener(move |this, _, window, cx| {
                             this.change_repo(Verb::Remove, id.clone(), window, cx)
@@ -310,11 +310,15 @@ impl Panel {
                     .px(px(3.))
                     .rounded_full()
                     .bg(rgb(if repo.enabled {
-                        palette.accent
+                        palette.switch_on
                     } else {
                         palette.switch_off
                     }))
-                    .child(div().size(px(18.)).rounded_full().bg(rgb(0xffffff)))
+                    .child(div().size(px(18.)).rounded_full().bg(rgb(if repo.enabled {
+                        palette.knob_on
+                    } else {
+                        palette.knob_off
+                    })))
                     .on_click(cx.listener(move |this, _, window, cx| {
                         this.change_repo(verb, toggle_id.clone(), window, cx)
                     })),
@@ -324,7 +328,7 @@ impl Panel {
                     .aria_label(format!("Delete {}", repo.name()))
                     .w(px(30.))
                     .hover(|button| button.bg(rgb(palette.control_hover)))
-                    .child(glyph(icons::TRASH, 16., palette.muted))
+                    .child(glyph(icons::TRASH, 16., palette.icon))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         if !this.repos.busy {
                             this.repos.confirm = Some(delete_id.clone());
@@ -385,6 +389,12 @@ pub(super) mod tests {
         })
     }
 
+    #[cfg(debug_assertions)]
+    /// The next event that changes something, skipping requests to reread the file.
+    fn next_change(rx: &async_channel::Receiver<Event>) -> Option<Event> {
+        std::iter::from_fn(|| rx.try_recv().ok()).find(|event| *event != Event::ReloadSettings)
+    }
+
     fn id(index: usize) -> String {
         format!("copr.fedorainfracloud.org/owner/project-{index}")
     }
@@ -427,7 +437,7 @@ pub(super) mod tests {
 
     #[gpui::test]
     fn settings_grow_with_the_repositories_up_to_five_rows(cx: &mut TestAppContext) {
-        for (count, expected) in [(0, 222.), (2, 276.), (11, 438.)] {
+        for (count, expected) in [(0, 280.), (2, 334.), (11, 496.)] {
             let (handle, mut cx, _) = open(cx, true, fake(count, None));
             cx.simulate_keystrokes("ctrl-,");
             cx.run_until_parked();
@@ -444,7 +454,7 @@ pub(super) mod tests {
         for verb in [Verb::Disable, Verb::Enable] {
             click(&mut cx, "repo-toggle-1");
             assert_eq!(backend.calls.lock().unwrap().pop(), Some((verb, id(1))));
-            assert_eq!(rx.try_recv().unwrap(), Event::ReposChanged);
+            assert_eq!(next_change(&rx), Some(Event::ReposChanged));
             handle
                 .update(&mut cx, |panel, _, _| {
                     assert!(!panel.repos.busy);
@@ -471,13 +481,17 @@ pub(super) mod tests {
         assert!(cx.debug_bounds("repo-confirm-0").is_none());
         assert!(cx.debug_bounds("repo-delete-0").is_some());
         assert!(backend.calls.lock().unwrap().is_empty());
-        assert!(rx.is_empty(), "Enter must not change the theme either");
+        assert_eq!(
+            next_change(&rx),
+            None,
+            "Enter must not change the theme either"
+        );
 
         click(&mut cx, "repo-delete-0");
         click(&mut cx, "repo-confirm-0");
         assert_eq!(*backend.calls.lock().unwrap(), [(Verb::Remove, id(0))]);
-        assert_eq!(rx.try_recv().unwrap(), Event::ReposChanged);
-        assert_eq!(height(&mut cx, handle), size(px(440.), px(222.)));
+        assert_eq!(next_change(&rx), Some(Event::ReposChanged));
+        assert_eq!(height(&mut cx, handle), size(px(440.), px(280.)));
         assert!(cx.debug_bounds("repo-delete-1").is_none());
     }
 
@@ -488,9 +502,9 @@ pub(super) mod tests {
         let (handle, mut cx, rx) = open(cx, true, backend);
         click(&mut cx, "settings");
         click(&mut cx, "repo-toggle-0");
-        assert!(rx.is_empty());
+        assert_eq!(next_change(&rx), None);
         assert!(cx.debug_bounds("repo-error").is_some());
-        assert_eq!(height(&mut cx, handle), size(px(440.), px(280.)));
+        assert_eq!(height(&mut cx, handle), size(px(440.), px(338.)));
 
         // Reopening settings starts clean.
         click(&mut cx, "settings");
@@ -503,7 +517,7 @@ pub(super) mod tests {
     fn the_header_collapses_the_list_and_remembers_it(cx: &mut TestAppContext) {
         let backend = fake(2, None);
         let (handle, mut cx, rx) = open(cx, true, backend.clone());
-        let (expanded, collapsed) = (size(px(440.), px(276.)), size(px(440.), px(168.)));
+        let (expanded, collapsed) = (size(px(440.), px(334.)), size(px(440.), px(226.)));
         click(&mut cx, "settings");
         assert_eq!(height(&mut cx, handle), expanded);
 
@@ -522,7 +536,7 @@ pub(super) mod tests {
         assert!(cx.debug_bounds("repo-confirm-0").is_none());
         assert!(cx.debug_bounds("repo-delete-0").is_some());
         assert!(backend.calls.lock().unwrap().is_empty());
-        assert!(rx.is_empty());
+        assert_eq!(next_change(&rx), None);
     }
 
     #[gpui::test]
@@ -530,13 +544,13 @@ pub(super) mod tests {
         let (handle, mut cx, _rx) = open(cx, true, fake(2, None));
         cx.simulate_keystrokes("c ctrl-,");
         cx.run_until_parked();
-        assert_eq!(height(&mut cx, handle), size(px(440.), px(276.)));
+        assert_eq!(height(&mut cx, handle), size(px(440.), px(334.)));
         cx.simulate_keystrokes("c");
         cx.run_until_parked();
-        assert_eq!(height(&mut cx, handle), size(px(440.), px(168.)));
+        assert_eq!(height(&mut cx, handle), size(px(440.), px(226.)));
         cx.simulate_keystrokes("c");
         cx.run_until_parked();
-        assert_eq!(height(&mut cx, handle), size(px(440.), px(276.)));
+        assert_eq!(height(&mut cx, handle), size(px(440.), px(334.)));
     }
 
     #[gpui::test]
@@ -552,7 +566,7 @@ pub(super) mod tests {
             .unwrap();
         cx.run_until_parked();
         // The header and the error banner, with no rows.
-        assert_eq!(height(&mut cx, handle), size(px(440.), px(226.)));
+        assert_eq!(height(&mut cx, handle), size(px(440.), px(284.)));
     }
 
     #[gpui::test]

@@ -1,6 +1,6 @@
 mod repos;
 
-use std::sync::Arc;
+use std::{sync::Arc, time::Duration};
 
 use async_channel::Sender;
 use gpui::{
@@ -21,7 +21,7 @@ use crate::{
     copr::{self, Backend},
     dnf::{Package, repo_label},
     icons::{self, glyph},
-    settings::{Settings, Theme},
+    settings::{Change, Settings, Theme},
     theme::Palette,
     updates::{Phase, Updates},
 };
@@ -34,6 +34,15 @@ const COLUMNS: f32 = 32.;
 const ROW: f32 = 54.;
 const WARNING: f32 = 58.;
 const SETTING: f32 = 58.;
+/// Rows above the COPR section in settings.
+const SETTING_ROWS: f32 = 2.;
+/// The interval control's segments. The settings file also accepts other values.
+const INTERVALS: [(&str, &str, Duration); 4] = [
+    ("interval-15m", "15 min", Duration::from_secs(15 * 60)),
+    ("interval-30m", "30 min", Duration::from_secs(30 * 60)),
+    ("interval-1h", "1 h", Duration::from_secs(60 * 60)),
+    ("interval-3h", "3 h", Duration::from_secs(3 * 60 * 60)),
+];
 /// The theme control's segments, in order. `None` follows the desktop.
 const THEMES: [(&str, &str, Option<Theme>); 3] = [
     ("theme-default", "Default", None),
@@ -41,7 +50,9 @@ const THEMES: [(&str, &str, Option<Theme>); 3] = [
     ("theme-dark", "Dark", Some(Theme::Dark)),
 ];
 const VISIBLE_ROWS: usize = 6;
-const MAX_HEIGHT: f32 = HEADER + 2. + COLUMNS + ROW * VISIBLE_ROWS as f32 + WARNING + FOOTER;
+/// The tallest the panel gets, showing either updates or settings.
+const MAX_HEIGHT: f32 = (HEADER + 2. + COLUMNS + ROW * VISIBLE_ROWS as f32 + WARNING + FOOTER)
+    .max(HEADER + 2. + SETTING * SETTING_ROWS + COLUMNS + WARNING + ROW * repos::VISIBLE as f32);
 
 fn panel_size(updates: &Updates, expanded: bool) -> Size<Pixels> {
     let mut height = HEADER + 2.;
@@ -191,7 +202,10 @@ impl Panel {
 
     fn desired_size(&self) -> Size<Pixels> {
         if self.expanded() && self.settings_open {
-            size(px(WIDTH), px(HEADER + 2. + SETTING + self.repos.height()))
+            size(
+                px(WIDTH),
+                px(HEADER + 2. + SETTING * SETTING_ROWS + self.repos.height()),
+            )
         } else {
             panel_size(&self.updates, self.expanded())
         }
@@ -226,6 +240,8 @@ impl Panel {
         self.settings_open = !self.settings_open;
         self.repos.confirm = None;
         if self.settings_open {
+            // Picks up hand edits, including for a panel that is never reopened.
+            let _ = self.events.try_send(Event::ReloadSettings);
             self.load_repos(window, cx);
         }
         self.resize(window, cx);
@@ -233,6 +249,21 @@ impl Panel {
 
     fn theme(&self) -> Theme {
         self.settings.theme.unwrap_or(self.system_theme)
+    }
+
+    fn palette(&self) -> Palette {
+        let theme = self.theme();
+        theme.palette(self.settings.colors(theme))
+    }
+
+    pub fn set_settings(
+        &mut self,
+        settings: Settings,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.settings = settings;
+        self.resize(window, cx);
     }
 
     fn set_system_theme(&mut self, theme: Theme, cx: &mut Context<Self>) {
@@ -250,11 +281,29 @@ impl Panel {
     }
 
     fn choose_theme(&mut self, theme: Option<Theme>, cx: &mut Context<Self>) {
-        if self.settings.theme == theme {
-            return;
+        if self.settings.theme != theme {
+            self.choose(Change::Theme(theme), cx);
         }
-        self.settings.theme = theme;
-        let _ = self.events.try_send(Event::SaveSettings(self.settings));
+    }
+
+    fn choose_interval(&mut self, interval: Duration, cx: &mut Context<Self>) {
+        if self.settings.check_interval != interval {
+            self.choose(Change::CheckInterval(interval), cx);
+        }
+    }
+
+    fn step_interval(&mut self, cx: &mut Context<Self>) {
+        // A hand-written value that is not on the control starts again from the first.
+        let next = INTERVALS
+            .iter()
+            .position(|(_, _, interval)| *interval == self.settings.check_interval)
+            .map_or(0, |current| (current + 1) % INTERVALS.len());
+        self.choose_interval(INTERVALS[next].2, cx);
+    }
+
+    fn choose(&mut self, change: Change, cx: &mut Context<Self>) {
+        change.apply(&mut self.settings);
+        let _ = self.events.try_send(Event::Save(change));
         cx.notify();
     }
 
@@ -283,6 +332,7 @@ impl Panel {
             "c" if self.settings_open && !control && !event.is_held => {
                 self.toggle_repos(window, cx)
             }
+            "i" if self.settings_open && !control && !event.is_held => self.step_interval(cx),
             "r" if control => self.refresh(),
             "down" | "up" | "pagedown" | "pageup"
                 if !self.settings_open && !self.updates.packages.is_empty() =>
@@ -305,7 +355,7 @@ impl Panel {
 
     fn header(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let (path, color) = icons::status(&self.updates);
-        let palette = self.theme().palette();
+        let palette = self.palette();
         let status_text = self.theme().status_text(&self.updates);
         let settings_label = if self.settings_open {
             "Close settings"
@@ -396,7 +446,7 @@ impl Panel {
                         if self.settings_open {
                             palette.ink
                         } else {
-                            palette.muted
+                            palette.icon
                         },
                     ))
                     .on_click(cx.listener(|this, _, window, cx| this.toggle_settings(window, cx))),
@@ -414,45 +464,79 @@ impl Panel {
                     .rounded(px(8.))
                     .cursor_pointer()
                     .hover(|button| button.bg(rgb(palette.control_hover)))
-                    .child(glyph(icons::CLOSE, 17., palette.muted))
+                    .child(glyph(icons::CLOSE, 17., palette.icon))
                     .on_click(|_, window, _| window.remove_window()),
             )
     }
 
     fn settings_view(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let palette = self.theme().palette();
-        let segments = THEMES.map(|(id, label, theme)| {
-            let selected = self.settings.theme == theme;
-            div()
-                .id(id)
-                .debug_selector(|| id.into())
-                .role(Role::RadioButton)
-                .aria_label(label)
-                .aria_toggled(if selected {
-                    Toggled::True
-                } else {
-                    Toggled::False
-                })
-                .flex()
-                .items_center()
-                .justify_center()
-                .w(px(76.))
-                .h(px(28.))
-                .rounded(px(6.))
-                .text_size(px(13.))
-                .font_weight(FontWeight::SEMIBOLD)
-                .cursor_pointer()
-                .when(selected, |segment| {
-                    segment.bg(rgb(palette.accent)).text_color(rgb(0xffffff))
-                })
-                .when(!selected, |segment| {
-                    segment
-                        .text_color(rgb(palette.muted))
-                        .hover(|s| s.bg(rgb(palette.control_active)))
-                })
-                .child(label)
-                .on_click(cx.listener(move |this, _, _, cx| this.choose_theme(theme, cx)))
-        });
+        div()
+            .flex()
+            .flex_col()
+            .flex_shrink_0()
+            .child(self.segmented_row(
+                ("theme", "Theme", "ArrowLeft ArrowRight", 76.),
+                &THEMES,
+                self.settings.theme,
+                Self::choose_theme,
+                cx,
+            ))
+            .child(self.segmented_row(
+                ("interval", "Check every", "I", 62.),
+                &INTERVALS,
+                self.settings.check_interval,
+                Self::choose_interval,
+                cx,
+            ))
+    }
+
+    /// A labelled setting with one segment for each of its values.
+    fn segmented_row<T: Copy + PartialEq + 'static>(
+        &self,
+        (id, label, shortcuts, width): (&'static str, &'static str, &'static str, f32),
+        options: &[(&'static str, &'static str, T)],
+        current: T,
+        choose: fn(&mut Self, T, &mut Context<Self>),
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<T> {
+        let palette = self.palette();
+        let segments: Vec<_> = options
+            .iter()
+            .map(|&(id, label, value)| {
+                let selected = current == value;
+                div()
+                    .id(id)
+                    .debug_selector(|| id.into())
+                    .role(Role::RadioButton)
+                    .aria_label(label)
+                    .aria_toggled(if selected {
+                        Toggled::True
+                    } else {
+                        Toggled::False
+                    })
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .w(px(width))
+                    .h(px(28.))
+                    .rounded(px(6.))
+                    .text_size(px(13.))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .cursor_pointer()
+                    .when(selected, |segment| {
+                        segment
+                            .bg(rgb(palette.button))
+                            .text_color(rgb(palette.on_button))
+                    })
+                    .when(!selected, |segment| {
+                        segment
+                            .text_color(rgb(palette.muted))
+                            .hover(|s| s.bg(rgb(palette.control_active)))
+                    })
+                    .child(label)
+                    .on_click(cx.listener(move |this, _, _, cx| choose(this, value, cx)))
+            })
+            .collect();
         div()
             .flex()
             .flex_shrink_0()
@@ -466,14 +550,14 @@ impl Panel {
                 div()
                     .text_size(px(14.))
                     .font_weight(FontWeight::SEMIBOLD)
-                    .child("Theme"),
+                    .child(label),
             )
             .child(
                 div()
-                    .id("theme")
+                    .id(id)
                     .role(Role::RadioGroup)
-                    .aria_label("Theme")
-                    .aria_keyshortcuts("ArrowLeft ArrowRight")
+                    .aria_label(label)
+                    .aria_keyshortcuts(shortcuts)
                     .flex()
                     .gap(px(2.))
                     .p(px(3.))
@@ -484,7 +568,7 @@ impl Panel {
     }
 
     fn footer(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let palette = self.theme().palette();
+        let palette = self.palette();
         let checked = match &self.updates.last_checked {
             Some(time) => format!("Last checked at {time}"),
             None => "DNF repositories".into(),
@@ -505,7 +589,7 @@ impl Panel {
                     .gap(px(7.))
                     .text_color(rgb(palette.muted))
                     .text_size(px(12.))
-                    .child(glyph(icons::CLOCK, 15., palette.muted))
+                    .child(glyph(icons::CLOCK, 15., palette.icon))
                     .child(checked),
             )
             .child(
@@ -522,18 +606,18 @@ impl Panel {
                     .h(px(32.))
                     .px(px(13.))
                     .rounded(px(8.))
-                    .bg(rgb(palette.accent))
-                    .text_color(rgb(0xffffff))
+                    .bg(rgb(palette.button))
+                    .text_color(rgb(palette.on_button))
                     .text_size(px(13.))
                     .font_weight(FontWeight::SEMIBOLD)
                     .when(self.updates.checking(), |button| button.opacity(0.6))
                     .when(!self.updates.checking(), |button| {
                         button
                             .cursor_pointer()
-                            .hover(|s| s.bg(rgb(palette.accent_hover)))
+                            .hover(|s| s.bg(rgb(palette.button_hover)))
                             .on_click(cx.listener(|this, _, _, _| this.refresh()))
                     })
-                    .child(glyph(icons::REFRESH, 16., 0xffffff))
+                    .child(glyph(icons::REFRESH, 16., palette.on_button))
                     .child("Refresh"),
             )
     }
@@ -546,7 +630,7 @@ impl Render for Panel {
             self.settings_open = false;
             self.repos.confirm = None;
         }
-        let palette = self.theme().palette();
+        let palette = self.palette();
         let desired = self.desired_size();
         // A Wayland configure can arrive after hover or package state has changed.
         // Commit the configured frame before requesting the current content size.
@@ -618,7 +702,7 @@ impl Render for Panel {
                                     .h(px(COLUMNS))
                                     .bg(rgb(palette.column_header))
                                     .text_size(px(12.))
-                                    .text_color(rgb(palette.muted))
+                                    .text_color(rgb(palette.header_text))
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .child(label)
                                     .child("New version"),
@@ -676,7 +760,7 @@ impl gpui::UniformListDecoration for ScrollIndicator {
     }
 }
 
-fn package_row(index: usize, pkg: &Package, palette: &'static Palette) -> impl IntoElement + use<> {
+fn package_row(index: usize, pkg: &Package, palette: Palette) -> impl IntoElement + use<> {
     let detail = format!("{}.{}\n{}\n{}", pkg.name, pkg.arch, pkg.version, pkg.repo);
     div()
         .id(index)
@@ -727,7 +811,7 @@ fn package_row(index: usize, pkg: &Package, palette: &'static Palette) -> impl I
         )
 }
 
-struct Tip(String, &'static Palette);
+struct Tip(String, Palette);
 
 impl Render for Tip {
     fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
@@ -873,7 +957,7 @@ mod tests {
     }
 
     fn settings_size() -> Size<Pixels> {
-        size(px(WIDTH), px(222.))
+        size(px(WIDTH), px(280.))
     }
 
     #[cfg(debug_assertions)]
@@ -974,8 +1058,16 @@ mod tests {
         cx.run_until_parked();
     }
 
-    fn saved(theme: Option<Theme>) -> Event {
-        Event::SaveSettings(Settings { theme })
+    fn saved(theme: Option<Theme>) -> Change {
+        Change::Theme(theme)
+    }
+
+    /// The next choice to be saved, skipping requests to reread the file.
+    fn next_save(rx: &async_channel::Receiver<Event>) -> Option<Change> {
+        std::iter::from_fn(|| rx.try_recv().ok()).find_map(|event| match event {
+            Event::Save(change) => Some(change),
+            _ => None,
+        })
     }
 
     #[cfg(debug_assertions)]
@@ -997,16 +1089,16 @@ mod tests {
         click(&mut cx, "settings");
         // An explicit choice survives system changes.
         click(&mut cx, "theme-light");
-        assert_eq!(rx.try_recv().unwrap(), saved(Some(Light)));
+        assert_eq!(next_save(&rx).unwrap(), saved(Some(Light)));
         system_prefers(&mut cx, handle, Dark);
         assert_theme(&mut cx, handle, Some(Light), Light);
         click(&mut cx, "theme-dark");
-        assert_eq!(rx.try_recv().unwrap(), saved(Some(Dark)));
+        assert_eq!(next_save(&rx).unwrap(), saved(Some(Dark)));
         system_prefers(&mut cx, handle, Light);
         assert_theme(&mut cx, handle, Some(Dark), Dark);
 
         click(&mut cx, "theme-default");
-        assert_eq!(rx.try_recv().unwrap(), saved(None));
+        assert_eq!(next_save(&rx).unwrap(), saved(None));
         assert_theme(&mut cx, handle, None, Light);
         click(&mut cx, "theme-default");
         assert!(
@@ -1024,7 +1116,7 @@ mod tests {
         let handle = panel_with_events(cx, true, state, tx);
         let mut cx = VisualTestContext::from_window(handle.into(), cx);
         cx.run_until_parked();
-        cx.simulate_keystrokes("space left right");
+        cx.simulate_keystrokes("space left right i");
         assert!(rx.is_empty());
 
         cx.simulate_keystrokes("ctrl-,");
@@ -1040,14 +1132,51 @@ mod tests {
             Some(Dark),
             None,
         ] {
-            assert_eq!(rx.try_recv().unwrap(), saved(theme));
+            assert_eq!(next_save(&rx).unwrap(), saved(theme));
         }
-        assert!(rx.is_empty());
+        assert_eq!(next_save(&rx), None);
         // Escape leaves settings before it closes the panel.
         cx.simulate_keystrokes("escape");
         assert_eq!(window_size(&mut cx, handle), list);
         cx.simulate_keystrokes("escape");
         assert!(handle.update(&mut cx, |_, _, _| ()).is_err());
+    }
+
+    #[cfg(debug_assertions)]
+    #[gpui::test]
+    fn the_interval_control_saves_its_choice(cx: &mut TestAppContext) {
+        let minutes = |m: u64| Change::CheckInterval(Duration::from_secs(m * 60));
+        let (tx, rx) = async_channel::unbounded();
+        let handle = panel_with_events(cx, true, sample(), tx);
+        let mut cx = VisualTestContext::from_window(handle.into(), cx);
+        cx.run_until_parked();
+        click(&mut cx, "settings");
+        // Opening settings asks for the file to be read again.
+        assert_eq!(rx.try_recv().unwrap(), Event::ReloadSettings);
+        click(&mut cx, "interval-30m");
+        assert_eq!(next_save(&rx), None);
+        click(&mut cx, "interval-3h");
+        assert_eq!(next_save(&rx), Some(minutes(180)));
+        cx.simulate_keystrokes("i i");
+        assert_eq!(next_save(&rx), Some(minutes(15)));
+        assert_eq!(next_save(&rx), Some(minutes(30)));
+    }
+
+    #[gpui::test]
+    fn reloaded_colors_reach_an_open_panel(cx: &mut TestAppContext) {
+        let handle = layer_panel(cx, true, sample());
+        let mut settings = Settings {
+            theme: Some(Theme::Dark),
+            ..Default::default()
+        };
+        settings.dark.background = Some(0x1e1e2e);
+        settings.light.background = Some(0xeff1f5);
+        handle
+            .update(cx, |panel, window, cx| {
+                panel.set_settings(settings, window, cx);
+                assert_eq!(panel.palette().background, 0x1e1e2e);
+            })
+            .unwrap();
     }
 
     #[gpui::test]
@@ -1056,9 +1185,11 @@ mod tests {
         // The test platform reports a light desktop.
         for (theme, shown) in [(Some(Theme::Dark), Theme::Dark), (None, Theme::Light)] {
             let events = async_channel::unbounded().0;
-            let handle = open(true, events, sample(), Settings { theme }, &app)
-                .await
-                .unwrap();
+            let settings = Settings {
+                theme,
+                ..Default::default()
+            };
+            let handle = open(true, events, sample(), settings, &app).await.unwrap();
             handle
                 .update(cx, |panel, _, _| assert_eq!(panel.theme(), shown))
                 .unwrap();
