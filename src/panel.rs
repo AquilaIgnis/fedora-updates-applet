@@ -2,8 +2,14 @@ use async_channel::Sender;
 use gpui::{
     AsyncApp, Bounds, CursorStyle, FocusHandle, FontWeight, HoverListenerMode, KeyDownEvent,
     MouseButton, Pixels, ScrollStrategy, Size, UniformListScrollHandle, Window, WindowBounds,
-    WindowDecorations, WindowHandle, WindowOptions, accesskit::Role, div, prelude::*, px, rgb,
-    size, uniform_list,
+    WindowDecorations, WindowHandle, WindowKind, WindowOptions,
+    accesskit::Role,
+    div,
+    layer_shell::{
+        Anchor, KeyboardInteractivity, Layer, LayerShellNotSupportedError, LayerShellOptions,
+    },
+    prelude::*,
+    px, rgb, size, uniform_list,
 };
 
 use crate::{
@@ -40,40 +46,81 @@ fn panel_size(updates: &Updates, expanded: bool) -> Size<Pixels> {
     size(px(WIDTH), px(height))
 }
 
-pub fn open(
-    pinned: bool,
-    events: Sender<Event>,
-    updates: Updates,
-    cx: &AsyncApp,
-) -> gpui::Task<gpui::Result<WindowHandle<Panel>>> {
-    // Let the compositor place the surface with room for the largest list before
-    // shrinking to the compact header. Wayland clients cannot set their position.
-    let bounds = cx.update(|cx| Bounds::centered(None, size(px(WIDTH), px(MAX_HEIGHT)), cx));
-    cx.open_window(
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Placement {
+    TopRight,
+    Dialog,
+}
+
+impl Placement {
+    fn preferred(compositor: &str) -> Self {
+        match compositor {
+            "Wayland" => Self::TopRight,
+            _ => Self::Dialog,
+        }
+    }
+
+    fn options(self, pinned: bool, updates: &Updates, cx: &gpui::App) -> WindowOptions {
+        let (kind, bounds) = match self {
+            // A parentless GPUI floating window is still a tileable Wayland toplevel.
+            Self::TopRight => (
+                WindowKind::LayerShell(LayerShellOptions {
+                    namespace: env!("CARGO_PKG_NAME").into(),
+                    layer: Layer::Top,
+                    anchor: Anchor::TOP | Anchor::RIGHT,
+                    margin: Some((px(12.), px(12.), px(0.), px(0.))),
+                    exclusive_zone: Some(px(0.)),
+                    keyboard_interactivity: KeyboardInteractivity::OnDemand,
+                    ..Default::default()
+                }),
+                Bounds::new(Default::default(), panel_size(updates, pinned)),
+            ),
+            // Leave room to expand downwards after the compositor places the dialog.
+            Self::Dialog => (
+                WindowKind::Dialog,
+                Bounds::centered(None, size(px(WIDTH), px(MAX_HEIGHT)), cx),
+            ),
+        };
         WindowOptions {
+            kind,
             app_id: Some(env!("CARGO_PKG_NAME").into()),
             window_bounds: Some(WindowBounds::Windowed(bounds)),
             window_decorations: Some(WindowDecorations::Client),
             titlebar: None,
             window_background: gpui::WindowBackgroundAppearance::Transparent,
             focus: pinned,
+            is_movable: self == Self::Dialog,
             is_resizable: false,
             ..Default::default()
-        },
-        move |window, cx| {
-            cx.new(|cx| {
-                cx.on_next_frame(window, |panel: &mut Panel, window, cx| {
-                    panel.resize(window, cx)
-                });
-                Panel::new(pinned, events, updates, window, cx)
-            })
-        },
-    )
+        }
+    }
+}
+
+pub async fn open(
+    pinned: bool,
+    events: Sender<Event>,
+    updates: Updates,
+    cx: &AsyncApp,
+) -> gpui::Result<WindowHandle<Panel>> {
+    let open_at = |placement: Placement| {
+        let options = cx.update(|cx| placement.options(pinned, &updates, cx));
+        let events = events.clone();
+        let updates = updates.clone();
+        cx.open_window(options, move |window, cx| {
+            cx.new(|cx| Panel::new(placement, pinned, events, updates, window, cx))
+        })
+    };
+    let placement = cx.update(|cx| Placement::preferred(cx.compositor_name()));
+    match open_at(placement).await {
+        Err(error) if error.is::<LayerShellNotSupportedError>() => open_at(Placement::Dialog).await,
+        result => result,
+    }
 }
 
 pub struct Panel {
     updates: Updates,
     events: Sender<Event>,
+    placement: Placement,
     pinned: bool,
     hovered: bool,
     focus: FocusHandle,
@@ -82,6 +129,7 @@ pub struct Panel {
 
 impl Panel {
     fn new(
+        placement: Placement,
         pinned: bool,
         events: Sender<Event>,
         updates: Updates,
@@ -91,9 +139,13 @@ impl Panel {
         window.set_window_title("Fedora Updates");
         let focus = cx.focus_handle();
         focus.focus(window, cx);
+        if placement == Placement::Dialog {
+            cx.on_next_frame(window, Self::resize);
+        }
         Self {
             updates,
             events,
+            placement,
             pinned,
             hovered: false,
             focus,
@@ -105,10 +157,12 @@ impl Panel {
         self.pinned || self.hovered
     }
 
-    fn resize(&self, window: &mut Window, cx: &mut Context<Self>) {
-        let desired = panel_size(&self.updates, self.expanded());
-        if window.bounds().size != desired {
-            window.resize(desired);
+    fn resize(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.placement == Placement::Dialog {
+            let desired = panel_size(&self.updates, self.expanded());
+            if window.bounds().size != desired {
+                window.resize(desired);
+            }
         }
         cx.notify();
     }
@@ -175,8 +229,13 @@ impl Panel {
                     .flex_1()
                     .items_center()
                     .gap(px(13.))
-                    .cursor(CursorStyle::OpenHand)
-                    .on_mouse_down(MouseButton::Left, |_, window, _| window.start_window_move())
+                    .when(self.placement == Placement::Dialog, |header| {
+                        header
+                            .cursor(CursorStyle::OpenHand)
+                            .on_mouse_down(MouseButton::Left, |_, window, _| {
+                                window.start_window_move()
+                            })
+                    })
                     .child(
                         div()
                             .flex()
@@ -312,14 +371,20 @@ impl Panel {
 }
 
 impl Render for Panel {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let desired = panel_size(&self.updates, self.expanded());
+        // A Wayland configure can arrive after hover or package state has changed.
+        // Commit the configured frame before requesting the current content size.
+        if self.placement == Placement::TopRight && window.bounds().size != desired {
+            window.defer(cx, move |window, _| window.resize(desired));
+        }
         div()
             .id("panel")
             .track_focus(&self.focus)
             .flex()
             .flex_col()
             .size_full()
-            .max_h(panel_size(&self.updates, self.expanded()).height)
+            .max_h(desired.height)
             .rounded(px(13.))
             .font_family("Noto Sans")
             .overflow_hidden()
@@ -495,7 +560,7 @@ impl Render for Tip {
     }
 }
 
-#[cfg(all(test, debug_assertions))]
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::{dnf::Report, updates::package};
@@ -507,6 +572,50 @@ mod tests {
         packages[1].repo = "copr:copr.fedorainfracloud.org:example:long-repository-name".into();
         updates.finish(Report::Complete(packages));
         updates
+    }
+
+    fn layer_panel(cx: &mut TestAppContext, pinned: bool, state: Updates) -> WindowHandle<Panel> {
+        let events = async_channel::unbounded().0;
+        cx.open_window(panel_size(&state, pinned), |window, cx| {
+            Panel::new(Placement::TopRight, pinned, events, state, window, cx)
+        })
+    }
+
+    #[gpui::test]
+    fn wayland_panel_requests_only_the_space_its_contents_need(cx: &mut TestAppContext) {
+        let mut state = sample();
+        state.finish(Report::Partial(
+            state.packages.to_vec(),
+            "Missing repository".into(),
+        ));
+        let placement = Placement::preferred("Wayland");
+        for (pinned, height) in [(false, 78.), (true, 550.)] {
+            let options = cx.update(|cx| placement.options(pinned, &state, cx));
+            let WindowKind::LayerShell(layer) = options.kind else {
+                panic!("A normal toplevel can be tiled over the requested panel size");
+            };
+            assert_eq!(layer.anchor, Anchor::TOP | Anchor::RIGHT);
+            assert_eq!(layer.layer, Layer::Top);
+            assert_eq!(layer.exclusive_zone, Some(px(0.)));
+            assert_eq!(
+                layer.keyboard_interactivity,
+                KeyboardInteractivity::OnDemand
+            );
+            assert!(!options.is_movable);
+            assert_eq!(
+                options.window_bounds.unwrap().get_bounds().size,
+                size(px(440.), px(height))
+            );
+        }
+    }
+
+    #[gpui::test]
+    fn fallback_requests_a_movable_dialog(cx: &mut TestAppContext) {
+        let placement = Placement::preferred("X11");
+        let options = cx.update(|cx| placement.options(false, &sample(), cx));
+        assert_eq!(options.kind, WindowKind::Dialog);
+        assert!(options.is_movable);
+        assert!(!options.is_resizable);
     }
 
     #[gpui::test]
@@ -532,12 +641,11 @@ mod tests {
             .unwrap();
     }
 
+    // GPUI records debug_bounds selectors only in debug builds.
+    #[cfg(debug_assertions)]
     #[gpui::test]
     fn long_repository_names_leave_room_for_the_version(cx: &mut TestAppContext) {
-        let state = sample();
-        let handle = cx.open_window(panel_size(&state, true), |window, cx| {
-            Panel::new(true, async_channel::unbounded().0, state, window, cx)
-        });
+        let handle = layer_panel(cx, true, sample());
         let mut cx = VisualTestContext::from_window(handle.into(), cx);
         cx.run_until_parked();
         let first = cx.debug_bounds("version-0").unwrap();
@@ -553,34 +661,87 @@ mod tests {
         assert!(cx.debug_bounds("row-0").is_none());
     }
 
+    #[cfg(debug_assertions)]
     #[gpui::test]
     fn hovering_expands_leaving_collapses_and_pin_keeps_the_list_open(cx: &mut TestAppContext) {
-        let state = sample();
-        let handle = cx.open_window(panel_size(&state, false), |window, cx| {
-            Panel::new(false, async_channel::unbounded().0, state, window, cx)
-        });
+        let handle = layer_panel(cx, false, sample());
         let mut cx = VisualTestContext::from_window(handle.into(), cx);
         cx.run_until_parked();
         let inside = point(px(92.), px(33.));
         let outside = point(px(-10.), px(-10.));
-        let expanded =
-            |cx: &mut VisualTestContext| handle.update(cx, |panel, _, _| panel.expanded()).unwrap();
+        let check_size = |cx: &mut VisualTestContext, expanded| {
+            handle
+                .update(cx, |panel, window, _| {
+                    assert_eq!(panel.expanded(), expanded);
+                    assert_eq!(window.bounds().size, panel_size(&panel.updates, expanded));
+                })
+                .unwrap();
+        };
         cx.simulate_mouse_move(outside, None, Modifiers::default());
-        assert!(!expanded(&mut cx));
+        check_size(&mut cx, false);
         cx.simulate_mouse_move(inside, None, Modifiers::default());
-        assert!(expanded(&mut cx));
+        check_size(&mut cx, true);
         cx.simulate_mouse_move(outside, None, Modifiers::default());
-        assert!(!expanded(&mut cx));
+        check_size(&mut cx, false);
 
         cx.simulate_mouse_move(inside, None, Modifiers::default());
         let pin = cx.debug_bounds("pin").unwrap().center();
         cx.simulate_click(pin, Modifiers::default());
         cx.simulate_mouse_move(outside, None, Modifiers::default());
-        assert!(expanded(&mut cx));
+        check_size(&mut cx, true);
         cx.simulate_keystrokes("enter");
-        assert!(!expanded(&mut cx));
+        check_size(&mut cx, false);
     }
 
+    #[gpui::test]
+    fn pinned_panel_resizes_when_results_or_warnings_change(cx: &mut TestAppContext) {
+        let handle = layer_panel(cx, true, Updates::default());
+        let mut cx = VisualTestContext::from_window(handle.into(), cx);
+        for (result, height) in [
+            (
+                Report::Partial(sample().packages.to_vec(), "Offline".into()),
+                550.,
+            ),
+            (Report::Complete(sample().packages.to_vec()), 492.),
+            (Report::Complete(vec![package("firefox")]), 222.),
+            (Report::Complete(vec![]), 136.),
+        ] {
+            let mut state = Updates::default();
+            state.finish(result);
+            handle
+                .update(&mut cx, |panel, window, cx| {
+                    panel.set_updates(state, window, cx)
+                })
+                .unwrap();
+            cx.run_until_parked();
+            handle
+                .update(&mut cx, |_, window, _| {
+                    assert_eq!(window.bounds().size, size(px(440.), px(height)));
+                })
+                .unwrap();
+        }
+    }
+
+    #[gpui::test]
+    fn late_expansion_after_pointer_exit_restores_compact_size(cx: &mut TestAppContext) {
+        let state = sample();
+        let compact = panel_size(&state, false);
+        let expanded = panel_size(&state, true);
+        let handle = layer_panel(cx, false, state);
+        let mut cx = VisualTestContext::from_window(handle.into(), cx);
+        cx.simulate_mouse_move(point(px(92.), px(33.)), None, Modifiers::default());
+        cx.simulate_mouse_move(point(px(-10.), px(-10.)), None, Modifiers::default());
+        cx.simulate_resize(expanded);
+        cx.run_until_parked();
+        handle
+            .update(&mut cx, |panel, window, _| {
+                assert!(!panel.expanded());
+                assert_eq!(window.bounds().size, compact);
+            })
+            .unwrap();
+    }
+
+    #[cfg(debug_assertions)]
     #[gpui::test]
     fn refresh_does_not_move_the_button_out_from_under_the_pointer(cx: &mut TestAppContext) {
         let mut state = sample();
@@ -588,15 +749,7 @@ mod tests {
             state.packages.to_vec(),
             "Missing repository".into(),
         ));
-        let handle = cx.open_window(panel_size(&state, true), |window, cx| {
-            Panel::new(
-                true,
-                async_channel::unbounded().0,
-                state.clone(),
-                window,
-                cx,
-            )
-        });
+        let handle = layer_panel(cx, true, state.clone());
         let mut cx = VisualTestContext::from_window(handle.into(), cx);
         cx.run_until_parked();
         let button = cx.debug_bounds("refresh").unwrap();
@@ -610,12 +763,13 @@ mod tests {
         assert_eq!(cx.debug_bounds("refresh"), Some(button));
     }
 
+    #[cfg(debug_assertions)]
     #[gpui::test]
     fn refresh_is_available_after_a_check_and_disabled_while_busy(cx: &mut TestAppContext) {
         let (tx, rx) = async_channel::unbounded();
         let mut state = sample();
         let handle = cx.open_window(panel_size(&state, true), |window, cx| {
-            Panel::new(true, tx, state.clone(), window, cx)
+            Panel::new(Placement::TopRight, true, tx, state.clone(), window, cx)
         });
         let mut cx = VisualTestContext::from_window(handle.into(), cx);
         cx.run_until_parked();
