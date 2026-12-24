@@ -73,10 +73,13 @@ async fn run(window_only: bool, cx: &mut AsyncApp) {
     let (events, inbox) = async_channel::unbounded();
     let mut updates = Updates::default();
     let settings_path = Settings::path();
-    let mut settings = settings_path
-        .as_deref()
-        .map(Settings::load)
-        .unwrap_or_default();
+    let mut settings = Settings::default();
+    if let Some(path) = &settings_path {
+        if let Err(error) = Settings::create_directory(path) {
+            eprintln!("Could not create the config directory ({error}).");
+        }
+        settings = Settings::load(path);
+    }
     let mut window: Option<WindowHandle<Panel>> = None;
     let mut tray = if window_only {
         None

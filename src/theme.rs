@@ -1,3 +1,5 @@
+use gpui::WindowAppearance;
+
 use crate::{
     settings::Theme,
     updates::{Phase, Updates},
@@ -70,6 +72,17 @@ const DARK: Palette = Palette {
     tip_text: 0x171c26,
 };
 
+/// On Linux GPUI takes this from the XDG desktop portal's `color-scheme` setting, where
+/// "no preference" counts as light.
+impl From<WindowAppearance> for Theme {
+    fn from(appearance: WindowAppearance) -> Self {
+        match appearance {
+            WindowAppearance::Dark | WindowAppearance::VibrantDark => Self::Dark,
+            WindowAppearance::Light | WindowAppearance::VibrantLight => Self::Light,
+        }
+    }
+}
+
 impl Theme {
     pub fn palette(self) -> &'static Palette {
         match self {
@@ -115,6 +128,18 @@ mod tests {
         };
         let (a, b) = (luminance(a), luminance(b));
         (a.max(b) + 0.05) / (a.min(b) + 0.05)
+    }
+
+    #[test]
+    fn window_appearance_maps_to_a_theme() {
+        for (appearance, theme) in [
+            (WindowAppearance::Light, Theme::Light),
+            (WindowAppearance::VibrantLight, Theme::Light),
+            (WindowAppearance::Dark, Theme::Dark),
+            (WindowAppearance::VibrantDark, Theme::Dark),
+        ] {
+            assert_eq!(Theme::from(appearance), theme);
+        }
     }
 
     #[test]

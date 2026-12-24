@@ -1,8 +1,8 @@
 use async_channel::Sender;
 use gpui::{
-    AsyncApp, Bounds, CursorStyle, FocusHandle, FontWeight, HoverListenerMode, KeyDownEvent,
-    MouseButton, Pixels, ScrollStrategy, Size, UniformListScrollHandle, Window, WindowBounds,
-    WindowDecorations, WindowHandle, WindowKind, WindowOptions,
+    AsyncApp, Bounds, CursorStyle, Div, FocusHandle, FontWeight, HoverListenerMode, KeyDownEvent,
+    MouseButton, Pixels, ScrollStrategy, Size, Stateful, Subscription, UniformListScrollHandle,
+    Window, WindowBounds, WindowDecorations, WindowHandle, WindowKind, WindowOptions,
     accesskit::{Role, Toggled},
     div,
     layer_shell::{
@@ -22,12 +22,14 @@ use crate::{
 };
 
 const WIDTH: f32 = 440.;
+const RADIUS: f32 = 13.;
 const HEADER: f32 = 76.;
 const FOOTER: f32 = 58.;
 const COLUMNS: f32 = 32.;
 const ROW: f32 = 54.;
 const WARNING: f32 = 58.;
 const SETTING: f32 = 58.;
+const SETTINGS_ROWS: usize = 2;
 const VISIBLE_ROWS: usize = 6;
 const MAX_HEIGHT: f32 = HEADER + 2. + COLUMNS + ROW * VISIBLE_ROWS as f32 + WARNING + FOOTER;
 
@@ -122,6 +124,9 @@ pub struct Panel {
     events: Sender<Event>,
     placement: Placement,
     settings: Settings,
+    /// The desktop's preference, used while the settings name no theme.
+    system_theme: Theme,
+    _appearance: Subscription,
     /// Opened on request from the tray, so it does not collapse when the pointer leaves.
     stays_open: bool,
     settings_open: bool,
@@ -146,7 +151,12 @@ impl Panel {
         if placement == Placement::Dialog {
             cx.on_next_frame(window, Self::resize);
         }
+        let appearance = cx.observe_window_appearance(window, |this, window, cx| {
+            this.set_system_theme(window.appearance().into(), cx)
+        });
         Self {
+            system_theme: window.appearance().into(),
+            _appearance: appearance,
             updates,
             events,
             placement,
@@ -165,7 +175,7 @@ impl Panel {
 
     fn desired_size(&self) -> Size<Pixels> {
         if self.expanded() && self.settings_open {
-            size(px(WIDTH), px(HEADER + 2. + SETTING))
+            size(px(WIDTH), px(HEADER + 2. + SETTING * SETTINGS_ROWS as f32))
         } else {
             panel_size(&self.updates, self.expanded())
         }
@@ -200,11 +210,34 @@ impl Panel {
         self.resize(window, cx);
     }
 
+    fn theme(&self) -> Theme {
+        self.settings.theme.unwrap_or(self.system_theme)
+    }
+
+    fn set_system_theme(&mut self, theme: Theme, cx: &mut Context<Self>) {
+        self.system_theme = theme;
+        cx.notify();
+    }
+
     fn toggle_theme(&mut self, cx: &mut Context<Self>) {
-        self.settings.theme = match self.settings.theme {
+        let opposite = match self.theme() {
             Theme::Light => Theme::Dark,
             Theme::Dark => Theme::Light,
         };
+        self.choose_theme(Some(opposite), cx);
+    }
+
+    fn toggle_follow_system(&mut self, cx: &mut Context<Self>) {
+        // Turning it off keeps the current look until the user flips dark mode.
+        let choice = match self.settings.theme {
+            None => Some(self.system_theme),
+            Some(_) => None,
+        };
+        self.choose_theme(choice, cx);
+    }
+
+    fn choose_theme(&mut self, theme: Option<Theme>, cx: &mut Context<Self>) {
+        self.settings.theme = theme;
         let _ = self.events.try_send(Event::SaveSettings(self.settings));
         cx.notify();
     }
@@ -222,6 +255,9 @@ impl Panel {
             "escape" => window.remove_window(),
             "," if control && self.expanded() => self.toggle_settings(window, cx),
             "space" | "enter" if self.settings_open && !event.is_held => self.toggle_theme(cx),
+            "s" if self.settings_open && !control && !event.is_held => {
+                self.toggle_follow_system(cx)
+            }
             "r" if control => self.refresh(),
             "down" | "up" | "pagedown" | "pageup"
                 if !self.settings_open && !self.updates.packages.is_empty() =>
@@ -244,8 +280,8 @@ impl Panel {
 
     fn header(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let (path, color) = icons::status(&self.updates);
-        let palette = self.settings.theme.palette();
-        let status_text = self.settings.theme.status_text(&self.updates);
+        let palette = self.theme().palette();
+        let status_text = self.theme().status_text(&self.updates);
         let settings_label = if self.settings_open {
             "Close settings"
         } else {
@@ -359,50 +395,37 @@ impl Panel {
     }
 
     fn settings_view(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let palette = self.settings.theme.palette();
-        let dark = self.settings.theme == Theme::Dark;
+        let palette = self.theme().palette();
         div()
             .flex()
+            .flex_col()
             .flex_shrink_0()
-            .h(px(SETTING))
-            .items_center()
-            .justify_between()
-            .px(px(18.))
-            .border_t_1()
-            .border_color(rgb(palette.line))
             .child(
-                div()
-                    .text_size(px(14.))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .child("Dark mode"),
+                switch_row(
+                    "follow-system",
+                    "Use system theme",
+                    "S",
+                    self.settings.theme.is_none(),
+                    palette,
+                )
+                .on_click(cx.listener(|this, _, _, cx| this.toggle_follow_system(cx))),
             )
             .child(
-                div()
-                    .id("dark-mode")
-                    .debug_selector(|| "dark-mode".into())
-                    .role(Role::Switch)
-                    .aria_label("Dark mode")
-                    .aria_toggled(if dark { Toggled::True } else { Toggled::False })
-                    .flex()
-                    .items_center()
-                    .when(dark, |switch| switch.justify_end())
-                    .w(px(44.))
-                    .h(px(24.))
-                    .px(px(3.))
-                    .rounded_full()
-                    .bg(rgb(if dark {
-                        palette.accent
-                    } else {
-                        palette.switch_off
-                    }))
-                    .cursor_pointer()
-                    .child(div().size(px(18.)).rounded_full().bg(rgb(0xffffff)))
-                    .on_click(cx.listener(|this, _, _, cx| this.toggle_theme(cx))),
+                switch_row(
+                    "dark-mode",
+                    "Dark mode",
+                    "Space",
+                    self.theme() == Theme::Dark,
+                    palette,
+                )
+                // GPUI does not clip children to the panel's rounded corners.
+                .rounded_b(px(RADIUS - 1.))
+                .on_click(cx.listener(|this, _, _, cx| this.toggle_theme(cx))),
             )
     }
 
     fn footer(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let palette = self.settings.theme.palette();
+        let palette = self.theme().palette();
         let checked = match &self.updates.last_checked {
             Some(time) => format!("Last checked at {time}"),
             None => "DNF repositories".into(),
@@ -463,7 +486,7 @@ impl Render for Panel {
         if !self.expanded() {
             self.settings_open = false;
         }
-        let palette = self.settings.theme.palette();
+        let palette = self.theme().palette();
         let desired = self.desired_size();
         // A Wayland configure can arrive after hover or package state has changed.
         // Commit the configured frame before requesting the current content size.
@@ -477,7 +500,7 @@ impl Render for Panel {
             .flex_col()
             .size_full()
             .max_h(desired.height)
-            .rounded(px(13.))
+            .rounded(px(RADIUS))
             .font_family("Noto Sans")
             .overflow_hidden()
             .bg(rgb(palette.background))
@@ -552,6 +575,55 @@ impl Render for Panel {
                     .child(self.footer(cx))
             })
     }
+}
+
+/// A settings line. The whole row is the control, so the label is clickable too.
+fn switch_row(
+    id: &'static str,
+    label: &'static str,
+    shortcut: &'static str,
+    on: bool,
+    palette: &'static Palette,
+) -> Stateful<Div> {
+    div()
+        .id(id)
+        .debug_selector(|| id.into())
+        .role(Role::Switch)
+        .aria_label(label)
+        .aria_keyshortcuts(shortcut)
+        .aria_toggled(if on { Toggled::True } else { Toggled::False })
+        .flex()
+        .flex_shrink_0()
+        .h(px(SETTING))
+        .items_center()
+        .justify_between()
+        .px(px(18.))
+        .border_t_1()
+        .border_color(rgb(palette.line))
+        .cursor_pointer()
+        .hover(|row| row.bg(rgb(palette.row_hover)))
+        .child(
+            div()
+                .text_size(px(14.))
+                .font_weight(FontWeight::SEMIBOLD)
+                .child(label),
+        )
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .when(on, |switch| switch.justify_end())
+                .w(px(44.))
+                .h(px(24.))
+                .px(px(3.))
+                .rounded_full()
+                .bg(rgb(if on {
+                    palette.accent
+                } else {
+                    palette.switch_off
+                }))
+                .child(div().size(px(18.)).rounded_full().bg(rgb(0xffffff))),
+        )
 }
 
 struct ScrollIndicator(u32);
@@ -783,7 +855,7 @@ mod tests {
     }
 
     fn settings_size() -> Size<Pixels> {
-        size(px(WIDTH), px(HEADER + 2. + SETTING))
+        size(px(WIDTH), px(194.))
     }
 
     #[cfg(debug_assertions)]
@@ -862,25 +934,68 @@ mod tests {
     }
 
     #[cfg(debug_assertions)]
+    fn assert_theme(
+        cx: &mut VisualTestContext,
+        handle: WindowHandle<Panel>,
+        chosen: Option<Theme>,
+        shown: Theme,
+    ) {
+        handle
+            .update(cx, |panel, _, _| {
+                assert_eq!(panel.settings.theme, chosen);
+                assert_eq!(panel.theme(), shown);
+            })
+            .unwrap();
+    }
+
+    #[cfg(debug_assertions)]
+    fn system_prefers(cx: &mut VisualTestContext, handle: WindowHandle<Panel>, theme: Theme) {
+        handle
+            .update(cx, |panel, _, cx| panel.set_system_theme(theme, cx))
+            .unwrap();
+        cx.run_until_parked();
+    }
+
+    fn saved(theme: Option<Theme>) -> Event {
+        Event::SaveSettings(Settings { theme })
+    }
+
+    #[cfg(debug_assertions)]
     #[gpui::test]
-    fn dark_mode_switch_changes_the_theme_and_asks_to_save_it(cx: &mut TestAppContext) {
+    fn theme_follows_the_system_until_the_user_chooses(cx: &mut TestAppContext) {
+        use Theme::{Dark, Light};
         let (tx, rx) = async_channel::unbounded();
         let handle = panel_with_events(cx, true, sample(), tx);
         let mut cx = VisualTestContext::from_window(handle.into(), cx);
         cx.run_until_parked();
+        assert_theme(&mut cx, handle, None, Light);
+        system_prefers(&mut cx, handle, Dark);
+        assert_theme(&mut cx, handle, None, Dark);
+        assert!(
+            rx.is_empty(),
+            "Following the system is not a choice to save"
+        );
+
+        // Flipping dark mode overrides the system and survives its changes.
         click(&mut cx, "settings");
-        for theme in [Theme::Dark, Theme::Light] {
-            click(&mut cx, "dark-mode");
-            assert_eq!(
-                rx.try_recv().unwrap(),
-                Event::SaveSettings(Settings { theme })
-            );
-            handle
-                .update(&mut cx, |panel, _, _| {
-                    assert_eq!(panel.settings.theme, theme)
-                })
-                .unwrap();
-        }
+        click(&mut cx, "dark-mode");
+        assert_eq!(rx.try_recv().unwrap(), saved(Some(Light)));
+        system_prefers(&mut cx, handle, Dark);
+        assert_theme(&mut cx, handle, Some(Light), Light);
+        click(&mut cx, "dark-mode");
+        assert_eq!(rx.try_recv().unwrap(), saved(Some(Dark)));
+        system_prefers(&mut cx, handle, Light);
+        assert_theme(&mut cx, handle, Some(Dark), Dark);
+
+        click(&mut cx, "follow-system");
+        assert_eq!(rx.try_recv().unwrap(), saved(None));
+        assert_theme(&mut cx, handle, None, Light);
+
+        // Turning it off keeps what is on screen.
+        system_prefers(&mut cx, handle, Dark);
+        click(&mut cx, "follow-system");
+        assert_eq!(rx.try_recv().unwrap(), saved(Some(Dark)));
+        assert_theme(&mut cx, handle, Some(Dark), Dark);
         assert!(rx.is_empty());
     }
 
@@ -892,17 +1007,14 @@ mod tests {
         let handle = panel_with_events(cx, true, state, tx);
         let mut cx = VisualTestContext::from_window(handle.into(), cx);
         cx.run_until_parked();
-        cx.simulate_keystrokes("space");
+        cx.simulate_keystrokes("space s");
         assert!(rx.is_empty());
 
         cx.simulate_keystrokes("ctrl-,");
         assert_eq!(window_size(&mut cx, handle), settings_size());
-        cx.simulate_keystrokes("space enter");
-        for theme in [Theme::Dark, Theme::Light] {
-            assert_eq!(
-                rx.try_recv().unwrap(),
-                Event::SaveSettings(Settings { theme })
-            );
+        cx.simulate_keystrokes("space enter s");
+        for theme in [Some(Theme::Dark), Some(Theme::Light), None] {
+            assert_eq!(rx.try_recv().unwrap(), saved(theme));
         }
         // Escape leaves settings before it closes the panel.
         cx.simulate_keystrokes("escape");
@@ -912,14 +1024,18 @@ mod tests {
     }
 
     #[gpui::test]
-    async fn a_new_panel_uses_the_saved_theme(cx: &mut TestAppContext) {
+    async fn a_new_panel_uses_the_saved_theme_or_the_system(cx: &mut TestAppContext) {
         let app = cx.update(|cx| cx.to_async());
-        let settings = Settings { theme: Theme::Dark };
-        let events = async_channel::unbounded().0;
-        let handle = open(true, events, sample(), settings, &app).await.unwrap();
-        handle
-            .update(cx, |panel, _, _| assert_eq!(panel.settings, settings))
-            .unwrap();
+        // The test platform reports a light desktop.
+        for (theme, shown) in [(Some(Theme::Dark), Theme::Dark), (None, Theme::Light)] {
+            let events = async_channel::unbounded().0;
+            let handle = open(true, events, sample(), Settings { theme }, &app)
+                .await
+                .unwrap();
+            handle
+                .update(cx, |panel, _, _| assert_eq!(panel.theme(), shown))
+                .unwrap();
+        }
     }
 
     #[gpui::test]
