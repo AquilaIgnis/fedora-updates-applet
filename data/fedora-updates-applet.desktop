@@ -1,0 +1,7 @@
+[Desktop Entry]
+Type=Application
+Name=Fedora Updates
+Comment=Check for package and Flatpak updates
+Exec=/usr/bin/fedora-updates-applet --daemon
+Terminal=false
+NoDisplay=true

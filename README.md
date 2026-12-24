@@ -17,7 +17,30 @@ Why ? Because don't have to install the 200 dependencies the usual gnome or kdeð
 
 # Install
 
+```bash
+sudo dnf copr enable acidburnmonkey/invigilatus
+sudo dnf install fedora-updates-applet
+```
+
+Start the daemon
+
+```bash
+systemctl --user enable --now fedora-updates-applet.service
+```
+
 # Dev
+
+## Build
+
+Local tar
+
+```bash
+tar -czf ~/rpmbuild/SOURCES/fedora-updates-applet-0.1.0.tar.gz \
+      --exclude=__pycache__ \
+      --transform 's,^,fedora-updates-applet-0.1.0/,' \
+      Cargo.toml Cargo.lock build.rs src tests benchit data docs .github README.md License project.spec
+
+```
 
 run tests
 
