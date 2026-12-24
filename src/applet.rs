@@ -32,8 +32,27 @@ use crate::{
 /// at login alongside the applet need a moment.
 const TRAY_WAIT: Duration = Duration::from_secs(10);
 
-const USAGE: &str =
-    "Usage: updateApplet [--daemon | --window | --check | --install | --status | --quit]";
+const VERSION: &str = concat!(env!("CARGO_PKG_NAME"), " ", env!("CARGO_PKG_VERSION"));
+
+const USAGE: &str = concat!(
+    "Usage: ",
+    env!("CARGO_PKG_NAME"),
+    " [--daemon | --window | --check | --install | --status | --quit | --help | --version]"
+);
+
+const HELP: &str =
+    "Check Fedora packages at startup and then every check_interval (30m by default).
+Running it again opens the panel of the running applet.
+  --daemon       stay in the tray, waiting for it if needed (for a user service)
+  --window       skip the tray and show the hover panel directly
+  -h, --help     print this help
+  -v, --version  print the version
+
+These ask the running applet:
+  --check        check for updates now
+  --install      install the listed updates, after the polkit prompt
+  --status       print the updates and how an installation is going
+  --quit         stop it";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Mode {
@@ -43,6 +62,7 @@ enum Mode {
     Daemon,
     Window,
     Help,
+    Version,
     /// Ask the running applet, then exit.
     Send(Command),
 }
@@ -57,6 +77,7 @@ fn parse(mut args: impl Iterator<Item = OsString>) -> Option<Mode> {
         Some(arg) if arg == "--status" => Mode::Send(Command::Status),
         Some(arg) if arg == "--quit" => Mode::Send(Command::Quit),
         Some(arg) if arg == "-h" || arg == "--help" => Mode::Help,
+        Some(arg) if arg == "-v" || arg == "--version" => Mode::Version,
         Some(_) => return None,
     };
     args.next().is_none().then_some(mode)
@@ -70,9 +91,11 @@ pub fn main() -> ExitCode {
     }
     let mode = match parse(args) {
         Some(Mode::Help) => {
-            println!(
-                "{USAGE}\n\nCheck Fedora packages at startup and then every check_interval (30m by default).\nRunning it again opens the panel of the running applet.\n  --daemon   stay in the tray, waiting for it if needed (for a user service)\n  --window   skip the tray and show the hover panel directly\n\nThese ask the running applet:\n  --check    check for updates now\n  --install  install the listed updates, after the polkit prompt\n  --status   print the updates and how an installation is going\n  --quit     stop it"
-            );
+            println!("{VERSION}\n{USAGE}\n\n{HELP}");
+            return ExitCode::SUCCESS;
+        }
+        Some(Mode::Version) => {
+            println!("{VERSION}");
             return ExitCode::SUCCESS;
         }
         Some(mode) => mode,
@@ -487,7 +510,12 @@ mod tests {
         assert_eq!(parse(&[]), Some(Mode::Tray));
         assert_eq!(parse(&["--daemon"]), Some(Mode::Daemon));
         assert_eq!(parse(&["--window"]), Some(Mode::Window));
-        assert_eq!(parse(&["-h"]), Some(Mode::Help));
+        for arg in ["-h", "--help"] {
+            assert_eq!(parse(&[arg]), Some(Mode::Help));
+        }
+        for arg in ["-v", "--version"] {
+            assert_eq!(parse(&[arg]), Some(Mode::Version));
+        }
         for (arg, command) in [
             ("--check", Command::Check),
             ("--install", Command::Install),
@@ -496,7 +524,12 @@ mod tests {
         ] {
             assert_eq!(parse(&[arg]), Some(Mode::Send(command)));
         }
-        for bad in [&["--other"][..], &["--panel"], &["--daemon", "--window"]] {
+        for bad in [
+            &["--other"][..],
+            &["--panel"],
+            &["--daemon", "--window"],
+            &["-v", "-h"],
+        ] {
             assert_eq!(parse(bad), None);
         }
     }

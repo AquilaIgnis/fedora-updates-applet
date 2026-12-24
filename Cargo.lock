@@ -1510,7 +1510,7 @@ dependencies = [
 
 [[package]]
 name = "fedora-updates-applet"
-version = "1.0.0"
+version = "1.0.0-dev0"
 dependencies = [
  "async-channel",
  "async-io",
