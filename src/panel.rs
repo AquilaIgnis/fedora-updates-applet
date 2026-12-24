@@ -38,13 +38,18 @@ const ROW: f32 = 54.;
 const WARNING: f32 = 58.;
 const SETTING: f32 = 58.;
 /// Rows above the repository sections in settings.
-const SETTING_ROWS: f32 = 2.;
+const SETTING_ROWS: f32 = 3.;
 /// The interval control's segments. The settings file also accepts other values.
 const INTERVALS: [(&str, &str, Duration); 4] = [
     ("interval-15m", "15 min", Duration::from_secs(15 * 60)),
     ("interval-30m", "30 min", Duration::from_secs(30 * 60)),
     ("interval-1h", "1 h", Duration::from_secs(60 * 60)),
     ("interval-3h", "3 h", Duration::from_secs(3 * 60 * 60)),
+];
+/// The tray icon control's segments: whether it hides while there are no updates.
+const TRAY: [(&str, &str, bool); 2] = [
+    ("tray-always", "Always", false),
+    ("tray-updates", "With updates", true),
 ];
 /// The theme control's segments, in order. `None` follows the desktop.
 const THEMES: [(&str, &str, Option<Theme>); 3] = [
@@ -413,6 +418,12 @@ impl Panel {
         self.choose_interval(INTERVALS[next].2, cx);
     }
 
+    fn choose_tray(&mut self, hide_idle: bool, cx: &mut Context<Self>) {
+        if self.settings.hide_idle_icon != hide_idle {
+            self.choose(Change::HideIdleIcon(hide_idle), cx);
+        }
+    }
+
     fn choose(&mut self, change: Change, cx: &mut Context<Self>) {
         change.apply(&mut self.settings);
         let _ = self.events.try_send(Event::Save(change));
@@ -452,6 +463,9 @@ impl Panel {
                 self.toggle_repos(Kind::Copr, window, cx)
             }
             "i" if self.settings_open && !control && !event.is_held => self.step_interval(cx),
+            "t" if self.settings_open && !control && !event.is_held => {
+                self.choose_tray(!self.settings.hide_idle_icon, cx)
+            }
             "r" if control => self.refresh(),
             "u" if control && self.expanded() && !self.settings_open && !event.is_held => {
                 self.install(window, cx)
@@ -641,6 +655,13 @@ impl Panel {
                 &INTERVALS,
                 self.settings.check_interval,
                 Self::choose_interval,
+                cx,
+            ))
+            .child(self.segmented_row(
+                ("tray", "Tray icon", "T", 96.),
+                &TRAY,
+                self.settings.hide_idle_icon,
+                Self::choose_tray,
                 cx,
             ))
     }
@@ -1174,7 +1195,7 @@ mod tests {
     }
 
     fn settings_size() -> Size<Pixels> {
-        size(px(WIDTH), px(398.))
+        size(px(WIDTH), px(456.))
     }
 
     #[cfg(debug_assertions)]
@@ -1377,6 +1398,22 @@ mod tests {
         cx.simulate_keystrokes("i i");
         assert_eq!(next_save(&rx), Some(minutes(15)));
         assert_eq!(next_save(&rx), Some(minutes(30)));
+    }
+
+    #[cfg(debug_assertions)]
+    #[gpui::test]
+    fn the_tray_icon_control_saves_its_choice(cx: &mut TestAppContext) {
+        let (tx, rx) = async_channel::unbounded();
+        let handle = panel_with_events(cx, true, sample(), tx);
+        let mut cx = VisualTestContext::from_window(handle.into(), cx);
+        cx.run_until_parked();
+        click(&mut cx, "settings");
+        click(&mut cx, "tray-always");
+        assert_eq!(next_save(&rx), None);
+        click(&mut cx, "tray-updates");
+        assert_eq!(next_save(&rx), Some(Change::HideIdleIcon(true)));
+        cx.simulate_keystrokes("t");
+        assert_eq!(next_save(&rx), Some(Change::HideIdleIcon(false)));
     }
 
     #[gpui::test]

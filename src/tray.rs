@@ -1,5 +1,5 @@
 use async_channel::Sender;
-use ksni::{MenuItem, ToolTip, Tray, menu::StandardItem};
+use ksni::{MenuItem, Status, ToolTip, Tray, menu::StandardItem};
 
 use crate::{
     Event, icons,
@@ -11,6 +11,7 @@ const PREVIEW_LIMIT: usize = 12;
 pub struct Indicator {
     events: Sender<Event>,
     pub updates: Updates,
+    pub hide_when_idle: bool,
 }
 
 impl Indicator {
@@ -18,6 +19,7 @@ impl Indicator {
         Self {
             events,
             updates: Updates::default(),
+            hide_when_idle: false,
         }
     }
 
@@ -33,6 +35,17 @@ impl Tray for Indicator {
 
     fn title(&self) -> String {
         format!("Fedora Updates · {}", self.updates.summary())
+    }
+
+    /// Hosts hide passive items. A check that failed is still worth showing, and a running
+    /// check keeps whatever was there, so the icon does not flash at every interval.
+    fn status(&self) -> Status {
+        let idle = self.updates.packages.is_empty() && self.updates.warning.is_none();
+        if self.hide_when_idle && idle {
+            Status::Passive
+        } else {
+            Status::Active
+        }
     }
 
     fn icon_pixmap(&self) -> Vec<ksni::Icon> {
@@ -183,6 +196,32 @@ mod tests {
             tray.updates.finish(report);
             check(&tray);
         }
+    }
+
+    #[test]
+    fn the_icon_hides_only_when_asked_and_there_is_nothing_to_report() {
+        let mut tray = Indicator::new(async_channel::unbounded().0);
+        let shown = |tray: &Indicator| matches!(tray.status(), Status::Active);
+        tray.updates.finish(Report::Complete(vec![]));
+        assert!(shown(&tray), "Off by default");
+        tray.hide_when_idle = true;
+        assert!(!shown(&tray));
+        // Stays hidden through the next check.
+        tray.updates.begin();
+        assert!(!shown(&tray));
+
+        for report in [
+            Report::Complete(vec![package("rpm")]),
+            Report::Failed("Offline".into()),
+            Report::Partial(vec![], "Copr down".into()),
+        ] {
+            tray.updates.finish(report);
+            assert!(shown(&tray));
+            tray.updates.begin();
+            assert!(shown(&tray));
+        }
+        tray.updates.finish(Report::Complete(vec![]));
+        assert!(!shown(&tray));
     }
 
     #[test]

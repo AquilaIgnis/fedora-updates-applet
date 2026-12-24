@@ -642,7 +642,7 @@ pub(super) mod tests {
 
     #[gpui::test]
     fn settings_grow_with_the_repositories_up_to_five_rows(cx: &mut TestAppContext) {
-        for (count, expected) in [(0, 398.), (2, 452.), (11, 614.)] {
+        for (count, expected) in [(0, 456.), (2, 510.), (11, 672.)] {
             let (handle, mut cx, _) = open(cx, true, fake(count, None));
             cx.simulate_keystrokes("ctrl-,");
             cx.run_until_parked();
@@ -702,7 +702,7 @@ pub(super) mod tests {
             [(Kind::Copr, Verb::Remove, id(0))]
         );
         assert_eq!(next_change(&rx), Some(Event::ReposChanged));
-        assert_eq!(height(&mut cx, handle), size(px(440.), px(398.)));
+        assert_eq!(height(&mut cx, handle), size(px(440.), px(456.)));
         assert!(cx.debug_bounds("repo-delete-1").is_none());
     }
 
@@ -715,7 +715,7 @@ pub(super) mod tests {
         click(&mut cx, "repo-toggle-0");
         assert_eq!(next_change(&rx), None);
         assert!(cx.debug_bounds("repo-error").is_some());
-        assert_eq!(height(&mut cx, handle), size(px(440.), px(456.)));
+        assert_eq!(height(&mut cx, handle), size(px(440.), px(514.)));
 
         // Reopening settings starts clean.
         click(&mut cx, "settings");
@@ -728,7 +728,7 @@ pub(super) mod tests {
     fn the_header_collapses_the_list_and_remembers_it(cx: &mut TestAppContext) {
         let backend = fake(2, None);
         let (handle, mut cx, rx) = open(cx, true, backend.clone());
-        let (expanded, collapsed) = (size(px(440.), px(452.)), size(px(440.), px(344.)));
+        let (expanded, collapsed) = (size(px(440.), px(510.)), size(px(440.), px(402.)));
         click(&mut cx, "settings");
         assert_eq!(height(&mut cx, handle), expanded);
 
@@ -755,13 +755,13 @@ pub(super) mod tests {
         let (handle, mut cx, _rx) = open(cx, true, fake(2, None));
         cx.simulate_keystrokes("c ctrl-,");
         cx.run_until_parked();
-        assert_eq!(height(&mut cx, handle), size(px(440.), px(452.)));
+        assert_eq!(height(&mut cx, handle), size(px(440.), px(510.)));
         cx.simulate_keystrokes("c");
         cx.run_until_parked();
-        assert_eq!(height(&mut cx, handle), size(px(440.), px(344.)));
+        assert_eq!(height(&mut cx, handle), size(px(440.), px(402.)));
         cx.simulate_keystrokes("c");
         cx.run_until_parked();
-        assert_eq!(height(&mut cx, handle), size(px(440.), px(452.)));
+        assert_eq!(height(&mut cx, handle), size(px(440.), px(510.)));
     }
 
     #[gpui::test]
@@ -777,7 +777,7 @@ pub(super) mod tests {
             .unwrap();
         cx.run_until_parked();
         // The header and the error banner, with no rows.
-        assert_eq!(height(&mut cx, handle), size(px(440.), px(402.)));
+        assert_eq!(height(&mut cx, handle), size(px(440.), px(460.)));
     }
 
     #[gpui::test]
@@ -836,7 +836,7 @@ pub(super) mod tests {
             let (handle, mut cx, _rx) = open(cx, true, both(copr, external));
             cx.simulate_keystrokes("ctrl-,");
             cx.run_until_parked();
-            let expected = 290. + 54. * rows as f32;
+            let expected = 348. + 54. * rows as f32;
             assert_eq!(
                 height(&mut cx, handle),
                 size(px(440.), px(expected)),
@@ -845,7 +845,7 @@ pub(super) mod tests {
             // A collapsed section gives its room to the other.
             cx.simulate_keystrokes("c");
             cx.run_until_parked();
-            let expected = 290. + 54. * external.clamp(1, 5) as f32;
+            let expected = 348. + 54. * external.clamp(1, 5) as f32;
             assert_eq!(height(&mut cx, handle), size(px(440.), px(expected)));
         }
     }
@@ -855,7 +855,7 @@ pub(super) mod tests {
         let (handle, mut cx, _rx) = open(cx, true, both(2, 2));
         cx.simulate_keystrokes("ctrl-, e");
         cx.run_until_parked();
-        assert_eq!(height(&mut cx, handle), size(px(440.), px(398.)));
+        assert_eq!(height(&mut cx, handle), size(px(440.), px(456.)));
     }
 
     #[cfg(debug_assertions)]
@@ -900,7 +900,7 @@ pub(super) mod tests {
                 panel.window_rows = Some(panel.rows_fitting(gpui::px(1400.)));
                 assert_eq!(panel.section_rows(), [11, 7, 0]);
                 panel.window_rows = Some(panel.rows_fitting(gpui::px(800.)));
-                assert_eq!(panel.section_rows(), [5, 4, 0]);
+                assert_eq!(panel.section_rows(), [4, 4, 0]);
                 // A short window scrolls instead of showing less than the panel does.
                 assert_eq!(panel.rows_fitting(gpui::px(300.)), 6);
             })

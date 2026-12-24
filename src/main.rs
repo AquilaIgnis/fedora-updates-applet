@@ -170,7 +170,10 @@ async fn run(window_only: bool, cx: &mut AsyncApp) {
     let mut tray = if window_only {
         None
     } else {
-        Indicator::new(events.clone())
+        let mut indicator = Indicator::new(events.clone());
+        // Set before registering, so a hidden icon never flashes at startup.
+        indicator.hide_when_idle = settings.hide_idle_icon;
+        indicator
             .spawn()
             .await
             .inspect_err(|err| eprintln!("Using the standalone window. Tray unavailable ({err})."))
@@ -227,6 +230,16 @@ async fn run(window_only: bool, cx: &mut AsyncApp) {
                 continue;
             }
             Event::Check { refresh } => {
+                // With the icon hidden no panel can be opened, so hand edits are read here.
+                let flatpak = settings.flatpak;
+                settings = reload(settings_path.as_deref(), settings);
+                notice_flatpak(flatpak, &settings, &events);
+                timer.set(settings.check_interval, &events, cx);
+                if let Some(handle) = window {
+                    let _ = handle.update(cx, |panel, window, cx| {
+                        panel.set_settings(settings, window, cx);
+                    });
+                }
                 // DNF is busy, and a check follows the installation anyway.
                 if updates.installing() {
                     continue;
@@ -279,7 +292,6 @@ async fn run(window_only: bool, cx: &mut AsyncApp) {
                     None => eprintln!("Could not save settings (no config directory)."),
                 }
                 timer.set(settings.check_interval, &events, cx);
-                continue;
             }
             Event::ReloadSettings => {
                 let flatpak = settings.flatpak;
@@ -291,7 +303,6 @@ async fn run(window_only: bool, cx: &mut AsyncApp) {
                         panel.set_settings(settings, window, cx);
                     });
                 }
-                continue;
             }
             Event::FullWindow(full) => {
                 if let Some(old) = window {
@@ -322,7 +333,10 @@ async fn run(window_only: bool, cx: &mut AsyncApp) {
         }
         if let Some(handle) = &tray
             && handle
-                .update(|item| item.updates = updates.clone())
+                .update(|item| {
+                    item.updates = updates.clone();
+                    item.hide_when_idle = settings.hide_idle_icon;
+                })
                 .await
                 .is_none()
         {

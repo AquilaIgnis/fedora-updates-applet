@@ -301,16 +301,16 @@ mod tests {
         cx.simulate_keystrokes("f ctrl-,");
         cx.run_until_parked();
         assert_eq!(listings(&backend), 0);
-        assert_eq!(height(&mut cx, handle), size(px(440.), px(398.)));
+        assert_eq!(height(&mut cx, handle), size(px(440.), px(456.)));
 
         cx.simulate_keystrokes("f");
         cx.run_until_parked();
         assert_eq!(listings(&backend), 1);
-        assert_eq!(height(&mut cx, handle), size(px(440.), px(506.)));
+        assert_eq!(height(&mut cx, handle), size(px(440.), px(564.)));
 
         cx.simulate_keystrokes("f");
         cx.run_until_parked();
-        assert_eq!(height(&mut cx, handle), size(px(440.), px(398.)));
+        assert_eq!(height(&mut cx, handle), size(px(440.), px(456.)));
     }
 
     #[test]

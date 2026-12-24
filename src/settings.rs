@@ -85,6 +85,8 @@ pub struct Settings {
     pub check_interval: Duration,
     /// Also look for Flatpak updates. On until turned off.
     pub flatpak: bool,
+    /// Ask the tray to hide the icon while there is nothing to report.
+    pub hide_idle_icon: bool,
     pub light: Colors,
     pub dark: Colors,
 }
@@ -95,6 +97,7 @@ impl Default for Settings {
             theme: None,
             check_interval: DEFAULT_INTERVAL,
             flatpak: true,
+            hide_idle_icon: false,
             light: Colors::default(),
             dark: Colors::default(),
         }
@@ -164,6 +167,13 @@ impl Settings {
                     _ => return Err("flatpak must be on or off".into()),
                 }
             }
+            "tray_icon" => {
+                self.hide_idle_icon = match value {
+                    "always" => false,
+                    "updates" => true,
+                    _ => return Err("tray_icon must be always or updates".into()),
+                }
+            }
             _ => {
                 let color = key
                     .split_once('.')
@@ -189,6 +199,7 @@ pub enum Change {
     Theme(Option<Theme>),
     CheckInterval(Duration),
     Flatpak(bool),
+    HideIdleIcon(bool),
 }
 
 impl Change {
@@ -197,6 +208,7 @@ impl Change {
             Self::Theme(theme) => settings.theme = theme,
             Self::CheckInterval(interval) => settings.check_interval = interval,
             Self::Flatpak(on) => settings.flatpak = on,
+            Self::HideIdleIcon(hide) => settings.hide_idle_icon = hide,
         }
     }
 
@@ -207,6 +219,9 @@ impl Change {
             Self::Theme(Some(Theme::Dark)) => ("theme", "dark".into()),
             Self::CheckInterval(interval) => ("check_interval", format_interval(interval)),
             Self::Flatpak(on) => ("flatpak", if on { "on" } else { "off" }.into()),
+            Self::HideIdleIcon(hide) => {
+                ("tray_icon", if hide { "updates" } else { "always" }.into())
+            }
         }
     }
 
@@ -344,6 +359,21 @@ mod tests {
         for on in [true, false] {
             Change::Flatpak(on).save(&path).unwrap();
             assert_eq!(Settings::load(&path).unwrap().flatpak, on);
+        }
+        fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn the_tray_icon_is_always_shown_until_asked_otherwise() {
+        assert!(!Settings::default().hide_idle_icon);
+        assert!(read("tray_icon=updates").0.hide_idle_icon);
+        assert!(!read("tray_icon=updates\ntray_icon=always").0.hide_idle_icon);
+        assert_eq!(read("tray_icon=never").1.len(), 1);
+
+        let path = env::temp_dir().join(format!("applet-tray-{}", std::process::id()));
+        for hide in [true, false] {
+            Change::HideIdleIcon(hide).save(&path).unwrap();
+            assert_eq!(Settings::load(&path).unwrap().hide_idle_icon, hide);
         }
         fs::remove_file(path).unwrap();
     }
