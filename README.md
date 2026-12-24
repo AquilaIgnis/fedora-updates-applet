@@ -69,12 +69,6 @@ tar -czf ~/rpmbuild/SOURCES/fedora-updates-applet-1.0.0.tar.gz \
 
 ```
 
-run tests
-
-```
-cargo run -- --tests
-```
-
 run binary
 
 ```

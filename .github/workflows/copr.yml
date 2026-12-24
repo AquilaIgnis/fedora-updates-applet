@@ -1,0 +1,53 @@
+name: copr
+# Makes the source RPM and has COPR build it, for every release the project is set up for.
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+jobs:
+  copr:
+    name: build on COPR
+    runs-on: ubuntu-latest
+    container: registry.fedoraproject.org/fedora:latest
+    permissions:
+      contents: read
+    env:
+      COPR_PROJECT: acidburnmonkey/invigilatus
+    defaults:
+      run:
+        # A job in a container otherwise gets sh.
+        shell: bash
+    steps:
+      # Before the checkout, which without git downloads the files alone, with nothing for
+      # "git archive" to read.
+      - name: Install tools
+        run: dnf install -y git-core rpm-build copr-cli
+      - uses: actions/checkout@v7
+      - name: Build the source RPM
+        run: |
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+          name=$(rpmspec -q --srpm --qf '%{name}' project.spec)
+          version=$(rpmspec -q --srpm --qf '%{version}' project.spec)
+          if [[ $GITHUB_REF_TYPE == tag && $GITHUB_REF_NAME != "v$version" ]]; then
+            echo "::error::Tag $GITHUB_REF_NAME does not match version $version in project.spec"
+            exit 1
+          fi
+          mkdir -p "$RUNNER_TEMP/rpmbuild/SOURCES"
+          git archive --prefix="$name-$version/" \
+            -o "$RUNNER_TEMP/rpmbuild/SOURCES/$name-$version.tar.gz" HEAD
+          rpmbuild -bs project.spec --define "_topdir $RUNNER_TEMP/rpmbuild"
+      - name: Build on COPR
+        env:
+          # The whole of the file that https://copr.fedorainfracloud.org/api/ shows.
+          COPR_CONFIG: ${{ secrets.COPR_CONFIG }}
+        run: |
+          if [[ -z $COPR_CONFIG ]]; then
+            echo '::error::The COPR_CONFIG secret is not set'
+            exit 1
+          fi
+          umask 077
+          mkdir -p ~/.config
+          printf '%s\n' "$COPR_CONFIG" > ~/.config/copr
+          # Waits for COPR, so the run fails if the build there does. The crates are
+          # downloaded during the build, hence the network.
+          copr-cli build --enable-net on "$COPR_PROJECT" "$RUNNER_TEMP"/rpmbuild/SRPMS/*.src.rpm
