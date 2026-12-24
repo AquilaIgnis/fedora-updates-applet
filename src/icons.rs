@@ -26,18 +26,6 @@ pub fn status(updates: &Updates) -> (&'static str, u32) {
     }
 }
 
-/// The icon theme's name for each state. The tray host draws the themed icon when its theme
-/// has one and otherwise uses the pixmap from `tray_icon`.
-pub fn theme_name(updates: &Updates) -> &'static str {
-    match updates.phase {
-        Phase::Checking => "view-refresh",
-        Phase::Partial => "dialog-warning",
-        Phase::Failed => "dialog-error",
-        Phase::Ready if updates.packages.is_empty() => "emblem-default",
-        Phase::Ready => "software-update-available",
-    }
-}
-
 fn artwork(path: &str, background: &str) -> String {
     format!(
         r#"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24">

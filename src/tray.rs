@@ -35,10 +35,6 @@ impl Tray for Indicator {
         format!("Fedora Updates · {}", self.updates.summary())
     }
 
-    fn icon_name(&self) -> String {
-        icons::theme_name(&self.updates).into()
-    }
-
     fn icon_pixmap(&self) -> Vec<ksni::Icon> {
         vec![icons::tray_icon(&self.updates)]
     }
@@ -162,27 +158,25 @@ mod tests {
     }
 
     #[test]
-    fn every_state_names_a_theme_icon_and_keeps_a_fallback_image() {
+    fn every_state_draws_its_own_icon_instead_of_naming_a_theme_one() {
         let mut tray = Indicator::new(async_channel::unbounded().0);
-        let check = |tray: &Indicator, name: &str| {
-            assert_eq!(tray.icon_name(), name);
-            assert_eq!(tray.icon_pixmap()[0].data.len(), 48 * 48 * 4);
+        let mut seen = Vec::new();
+        let mut check = |tray: &Indicator| {
+            // A name would take precedence over the drawn icon in the tray host.
+            assert_eq!(tray.icon_name(), "");
+            let data = tray.icon_pixmap().remove(0).data;
+            assert!(!seen.contains(&data), "Two states look the same");
+            seen.push(data);
         };
-        check(&tray, "view-refresh");
-        for (report, name) in [
-            (
-                Report::Complete(vec![package("rpm")]),
-                "software-update-available",
-            ),
-            (Report::Complete(vec![]), "emblem-default"),
-            (
-                Report::Partial(vec![package("rpm")], "Offline".into()),
-                "dialog-warning",
-            ),
-            (Report::Failed("Offline".into()), "dialog-error"),
+        check(&tray);
+        for report in [
+            Report::Complete(vec![package("rpm")]),
+            Report::Complete(vec![]),
+            Report::Partial(vec![package("rpm")], "Offline".into()),
+            Report::Failed("Offline".into()),
         ] {
             tray.updates.finish(report);
-            check(&tray, name);
+            check(&tray);
         }
     }
 

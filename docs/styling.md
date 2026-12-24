@@ -31,15 +31,14 @@ Values are `system` (Default), `light` and `dark`. Restart the applet after edit
 
 ## Tray icon
 
-The tray asks your icon theme for these names:
+The applet draws its own tray icons, so they look the same with any icon theme.
 
-| State             | Icon name                   |
-| ----------------- | --------------------------- |
-| Checking          | `view-refresh`              |
-| Updates available | `software-update-available` |
-| Up to date        | `emblem-default`            |
-| Partial results   | `dialog-warning`            |
-| Check failed      | `dialog-error`              |
+| State             | Icon             | Color     |
+| ----------------- | ---------------- | --------- |
+| Checking          | Refresh arrows   | Grey-blue |
+| Updates available | Download arrow   | Blue      |
+| Up to date        | Check mark       | Green     |
+| Partial results   | Download arrow   | Orange    |
+| Check failed      | Exclamation mark | Red       |
 
-To change how they look, change your icon theme. If a theme lacks an icon, the applet provides its own (tested with Waybar).
-Icons inside the panel do not follow the icon theme.
+The theme setting does not change them.
