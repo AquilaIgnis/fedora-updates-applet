@@ -185,3 +185,84 @@ before=... after=...`, median of 3 runs, 300 RPMs and 10 Flatpaks, in headless M
 - CPU time includes the fake tools and, after this step, the ended panel processes.
 - The growth over checks is gone: 2724 kB of private dirty memory after one check, 2884 kB after
   100.
+
+## Step 3: release build profile
+
+Measured 2026-12-24, same machine. "Before" is commit 11599b1 with cargo's default release profile.
+"After" sets `lto = "fat"`, `codegen-units = 1` and `strip = true`, and `build.rs` packs the
+relative relocations.
+
+| Measure                                | Before   | After   |
+| -------------------------------------- | -------- | ------- |
+| Binary on disk                         | 45.0 MB  | 24.5 MB |
+| `.data.rel.ro`, private once relocated | 1152 kB  | 685 kB  |
+| Relocation records                     | 1520 kB  | 16 kB   |
+| Load and exit (`--help`), median       | 1.23 ms  | 1.01 ms |
+| Tray, idle, private dirty              | 2.7 MB   | 2.3 MB  |
+| Tray, idle, RSS from a cold cache      | 14.8 MB  | 14.4 MB |
+| Panel open, private dirty              | 47.8 MB  | 47.6 MB |
+| Panel open, PSS                        | 100.0 MB | 95.4 MB |
+| First frame, cold                      | 245 ms   | 233 ms  |
+| First frame, reopening                 | 211 ms   | 212 ms  |
+| CPU time for each scrolled frame       | 0.88 ms  | 0.84 ms |
+| Parse 300 packages                     | 47 µs    | 42 µs   |
+| Scan the catalog                       | 4.5 ms   | 4.3 ms  |
+| Scan the gzip catalog                  | 63 ms    | 63 ms   |
+
+- The panel rows and tray private dirty are from `benchit/compare.py`, median of 5 interleaved runs.
+  Panel private dirty varies between invocations: the unchanged "before" binary read 45.6 to
+  50.9 MB in `applet.py` runs.
+- The tray's RSS hardly moves although its read-only data shrank by 1.8 MB (mostly the relocation
+  records): fat LTO leaves 1.4 MB more code mapped. Those pages are shared and reclaimable.
+
+### What it costs
+
+| Measure                                   | Before | After   |
+| ----------------------------------------- | ------ | ------- |
+| Release build from nothing                | 42 s   | 142 s   |
+| `cargo build --release` after an edit     | 3.8 s  | 99 s    |
+| `cargo test --release` after an edit      | 4.5 s  | 101 s   |
+| Release build after editing a notes file  | 3.8 s  | nothing |
+
+- `CARGO_PROFILE_RELEASE_LTO=off CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16` before a command brings
+  back the old speed (3.5 s after an edit; its dependencies are built once, in 37 s).
+- `strip` removes function names, so heaptrack and backtraces need
+  `CARGO_PROFILE_RELEASE_STRIP=false`.
+
+### Not adopted
+
+All with packed relocations and `strip`. RSS is from a cold cache, the other memory from
+`applet.py`. These are other runs than the table above, so they differ a little.
+
+| Measure                   | thin LTO | fat (used) | abort    | `s`      | `z`     |
+| ------------------------- | -------- | ---------- | -------- | -------- | ------- |
+| Binary                    | 31.7 MB  | 24.5 MB    | 21.6 MB  | 18.1 MB  | 16.6 MB |
+| Release build             | 40 s     | 142 s      | 130 s    | 105 s    | 92 s    |
+| Tray, private dirty       | 2.6 MB   | 2.3 MB     | 2.2 MB   | 2.2 MB   | 2.3 MB  |
+| Tray, RSS                 | 13.6 MB  | 14.4 MB    | 12.8 MB  | 13.3 MB  |         |
+| Panel open, PSS           | 107.2 MB | 103.4 MB   | 101.4 MB | 99.5 MB  | 98.3 MB |
+| Load and exit             | 1.21 ms  | 0.99 ms    | 1.00 ms  | 1.02 ms  | 1.02 ms |
+| CPU for a scrolled frame  |          | 0.84 ms    |          | 0.90 ms  |         |
+| Parse 300 packages        |          | 42 µs      |          | 53 µs    | 74 µs   |
+| Scan the gzip catalog     |          | 63 ms      |          | 64 ms    | 78 ms   |
+
+"abort" is fat with `panic = "abort"`, "`s`" and "`z`" are fat with that `opt-level`.
+
+- `opt-level = "s"` loses the speed gains (a frame costs what it did before, parsing more) for
+  1 MB less RSS in the tray (shared code) and 4 MB less PSS with the panel open. It opened the
+  panel 9 ms sooner from a cold cache.
+- `opt-level = "s"` with this crate kept at 3 is no use: 23.5 MB, probably because much of GPUI's
+  generic code is compiled into this crate.
+- `opt-level = "z"` is slower again (also 15% more CPU a frame, by clock ticks).
+- `panic = "abort"` saves almost no private memory, and panics that `blocking` and `async-task`
+  catch today would end the process.
+- Thin LTO builds as fast as no LTO, but barely improves private memory or load time.
+
+```sh
+/usr/bin/python3 -I benchit/compare.py before=target/bench/previous after=target/release/fedora-updates-applet
+hyperfine --shell=none --warmup 500 --runs 3000 \
+    'target/bench/previous --help' 'target/release/fedora-updates-applet --help'
+```
+
+A variant is built with `CARGO_PROFILE_RELEASE_OPT_LEVEL=s` or `CARGO_PROFILE_RELEASE_PANIC=abort`
+and its own `CARGO_TARGET_DIR`.

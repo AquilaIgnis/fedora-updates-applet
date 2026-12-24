@@ -24,6 +24,13 @@ gpui = { version = "0.3", features = ["test-support"] }
 [profile.dev]
 debug = 0
 
+# Smaller and quicker to load, at the cost of much slower release builds. benchit/memory.md
+# has the measurements, also of opt-level = "s" and panic = "abort", which are not used.
+[profile.release]
+lto = "fat"
+codegen-units = 1
+strip = true
+
 [[bench]]
 name = "packages"
 path = "benchit/packages.rs"
