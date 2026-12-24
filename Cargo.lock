@@ -1513,12 +1513,16 @@ name = "fedora-updates-applet"
 version = "0.1.0"
 dependencies = [
  "async-channel",
+ "async-io",
  "flate2",
+ "futures-lite",
  "gpui",
  "gpui_platform",
  "jiff",
  "ksni",
  "memchr",
+ "serde",
+ "serde_json",
  "zbus 5.19.0",
 ]
 

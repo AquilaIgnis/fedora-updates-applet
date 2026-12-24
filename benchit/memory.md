@@ -143,7 +143,7 @@ Private dirty memory is unchanged: the step is about the processes above.
 | Panel closed           | 50.9 MB | 50.9 MB |
 | Closed, 10 reopens     | 52.6 MB | 52.5 MB |
 
-### Growth over repeated checks (not fixed)
+### Growth over repeated checks (fixed by step 2)
 
 The idle applet's private dirty memory grows with each check, before and after this step:
 
@@ -156,3 +156,32 @@ The idle applet's private dirty memory grows with each check, before and after t
 
 About half is glibc's per-thread heaps. The rest, about 4 kB a check late in the run, has not been
 traced.
+
+## Step 2: the panel in its own process
+
+Measured 2026-12-24, same machine. "Before" is commit ca235d9. `python3 benchit/applet.py
+before=... after=...`, median of 3 runs, 300 RPMs and 10 Flatpaks, in headless Mutter.
+
+| State                           | Before   | After    |
+| ------------------------------- | -------- | -------- |
+| Tray, idle, private dirty       | 4.7 MB   | 2.7 MB   |
+| Tray, idle, RSS                 | 22.1 MB  | 15.5 MB  |
+| Tray, idle, threads             | 35       | 5        |
+| Panel open, private dirty       | 49.2 MB  | 50.9 MB  |
+| Panel open, PSS                 | 105.8 MB | 108.2 MB |
+| Panel open, RSS                 | 173.5 MB | 187.6 MB |
+| Panel closed, private dirty     | 50.8 MB  | 2.8 MB   |
+| Panel closed, RSS               | 175.3 MB | 15.6 MB  |
+| Then 10 reopens and 30 checks   | 54.1 MB  | 2.9 MB   |
+| First frame, first opening      | 206 ms   | 224 ms   |
+| First frame, reopening          | 21 ms    | 213 ms   |
+| CPU time for each reopening     | 29 ms    | 256 ms   |
+| Binary on disk                  | 44.8 MB  | 45.0 MB  |
+
+- With the panel open there are two processes, so RSS counts the pages they share twice. PSS does
+  not.
+- The cost is reopening: GPUI, the GPU driver and the fonts start again each time.
+- "First frame" is from the `Show` call to the first buffer attached to a surface.
+- CPU time includes the fake tools and, after this step, the ended panel processes.
+- The growth over checks is gone: 2724 kB of private dirty memory after one check, 2884 kB after
+  100.

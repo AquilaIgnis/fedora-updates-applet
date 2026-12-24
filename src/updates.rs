@@ -1,12 +1,14 @@
 use std::sync::Arc;
 
+use serde::{Deserialize, Serialize};
+
 use crate::{
     dnf::Report,
     install::{Event, Source, Step},
     packages::Packages,
 };
 
-#[derive(Clone, Default)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub enum Phase {
     #[default]
     Checking,
@@ -15,7 +17,7 @@ pub enum Phase {
     Failed,
 }
 
-#[derive(Clone, Default)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Updates {
     pub phase: Phase,
     pub packages: Arc<Packages>,

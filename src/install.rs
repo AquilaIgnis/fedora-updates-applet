@@ -12,7 +12,7 @@ use std::{
 };
 
 use async_channel::Sender;
-use gpui::{App, AppContext};
+use serde::{Deserialize, Serialize};
 
 use crate::repo::Backend;
 
@@ -21,7 +21,7 @@ use crate::repo::Backend;
 const UNIT: &str = "fedora-updates-applet-upgrade";
 const POLL: Duration = Duration::from_millis(300);
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Source {
     System,
     Flatpak,
@@ -36,7 +36,7 @@ impl Source {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Event {
     Started {
         system: bool,
@@ -48,7 +48,7 @@ pub enum Event {
     Finished(Source, Result<(), String>),
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Step {
     /// With the latest line of output.
     Running(String),
@@ -56,21 +56,19 @@ pub enum Step {
     Failed(String),
 }
 
-/// Installs in the background, reporting to the applet's event loop. Holds the backend, and
-/// with it any authorization, until done.
-pub fn start(
+/// An installation for the caller to run off its main thread, reporting to `events`. It holds
+/// the backend, and with it any authorization, until done.
+pub fn job(
     backend: Arc<dyn Backend>,
     system: bool,
     flatpak: bool,
     events: Sender<crate::Event>,
-    cx: &App,
-) {
-    cx.background_spawn(async move {
+) -> impl FnOnce() + Send + 'static {
+    move || {
         run(&*backend, system, flatpak, |event| {
             let _ = events.try_send(crate::Event::Install(event));
         })
-    })
-    .detach();
+    }
 }
 
 /// Blocks until both are done. Authorization comes first, so cancelling it cancels all.

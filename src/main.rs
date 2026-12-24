@@ -10,6 +10,8 @@ mod install;
 mod instance;
 mod packages;
 mod panel;
+mod panels;
+mod protocol;
 mod repo;
 mod session;
 mod settings;
@@ -17,14 +19,24 @@ mod theme;
 mod tray;
 mod updates;
 
-use std::{env, ffi::OsString, path::Path, process::ExitCode, sync::Arc, time::Duration};
+use std::{
+    env,
+    ffi::OsString,
+    path::Path,
+    process::ExitCode,
+    sync::Arc,
+    thread,
+    time::{Duration, Instant},
+};
 
 use async_channel::{Receiver, Sender};
-use gpui::{AppContext, AsyncApp, QuitMode, Task, WindowHandle};
+use async_io::Timer;
+use futures_lite::future;
 use ksni::TrayMethods;
 
 use instance::{Command, Reply};
-use panel::Panel;
+use panels::Panels;
+use protocol::{FromPanel, ToPanel};
 use settings::{Change, Settings};
 use tray::Indicator;
 use updates::Updates;
@@ -49,9 +61,14 @@ enum Event {
     ReposChanged,
     /// Flatpak checks were turned on or off.
     FlatpakChanged,
-    /// Moves the UI into a normal window, or back to the small panel.
+    /// Moves the UI into a normal window, or back to the small panel. The panel process does
+    /// this itself.
     FullWindow(bool),
     Install(install::Event),
+    /// What the panel process with this number says.
+    Panel(u64, FromPanel),
+    /// The panel process with this number has ended.
+    PanelGone(u64),
     Quit,
 }
 
@@ -94,6 +111,10 @@ fn main() -> ExitCode {
     // Started by pkexec as root, with no display of its own.
     if args.peek().is_some_and(|arg| arg == helper::ARGUMENT) {
         return helper::run();
+    }
+    // Started by the applet to show its window.
+    if args.peek().is_some_and(|arg| arg == protocol::ARGUMENT) {
+        return panel::process::main();
     }
     let mode = match parse(args) {
         Some(Mode::Help) => {
@@ -146,27 +167,21 @@ fn main() -> ExitCode {
         },
     };
 
-    gpui_platform::application()
-        .with_quit_mode(QuitMode::Explicit)
-        .run(move |cx| {
-            cx.spawn(async move |cx| run(mode, events, inbox, cx).await)
-                .detach();
-        });
+    async_io::block_on(run(mode, events, inbox));
     ExitCode::SUCCESS
 }
 
-fn start_check(refresh: bool, flatpaks: bool, events: Sender<Event>, cx: &AsyncApp) {
-    let rpms = cx.background_spawn(async move { dnf::check(refresh) });
-    // Flatpak is not run at all while its checks are off.
-    let apps = flatpaks.then(|| cx.background_spawn(async { flatpak::updates() }));
-    cx.background_spawn(async move {
-        let mut report = rpms.await;
+fn start_check(refresh: bool, flatpaks: bool, events: Sender<Event>) {
+    thread::spawn(move || {
+        // Flatpak is not run at all while its checks are off. Otherwise both run at once.
+        let apps = flatpaks.then(|| thread::spawn(flatpak::updates));
+        let mut report = dnf::check(refresh);
         if let Some(apps) = apps {
-            report = flatpak::merge(report, apps.await);
+            let apps = apps.join().expect("The Flatpak check panicked.");
+            report = flatpak::merge(report, apps);
         }
         let _ = events.try_send(Event::Checked(report));
-    })
-    .detach();
+    });
 }
 
 /// Starts a check now, or remembers to run one after the check already in flight.
@@ -207,29 +222,53 @@ fn notice_flatpak(before: bool, settings: &Settings, events: &Sender<Event>) {
     }
 }
 
-/// The repeating update check. Dropping it stops the checks.
-struct Timer {
+/// When the next things are due.
+struct Schedule {
     interval: Duration,
-    _task: Task<()>,
+    check: Instant,
+    /// When to stop waiting for a tray and show the panel instead.
+    tray: Option<Instant>,
 }
 
-impl Timer {
-    fn start(interval: Duration, events: Sender<Event>, cx: &AsyncApp) -> Self {
+impl Schedule {
+    fn new(interval: Duration, now: Instant) -> Self {
         Self {
             interval,
-            _task: schedule_checks(interval, events, cx),
+            check: now + interval,
+            tray: None,
         }
     }
 
     /// Restarts only on a change, so rereading settings does not postpone the next check.
-    fn set(&mut self, interval: Duration, events: &Sender<Event>, cx: &AsyncApp) {
+    fn set(&mut self, interval: Duration, now: Instant) {
         if interval != self.interval {
-            *self = Self::start(interval, events.clone(), cx);
+            self.interval = interval;
+            self.check = now + interval;
+        }
+    }
+
+    fn deadline(&self) -> Instant {
+        self.tray.map_or(self.check, |tray| tray.min(self.check))
+    }
+
+    /// What has come due, one thing at a time.
+    fn due(&mut self, now: Instant) -> Option<Event> {
+        if self.tray.is_some_and(|tray| tray <= now) {
+            self.tray = None;
+            Some(Event::NoTray)
+        } else if self.check <= now {
+            // Counted from now, so waking late does not bring a burst of checks.
+            self.check = now + self.interval;
+            Some(Event::Check { refresh: false })
+        } else {
+            None
         }
     }
 }
 
-async fn run(mode: Mode, events: Sender<Event>, inbox: Receiver<Event>, cx: &mut AsyncApp) {
+/// The applet: the tray, the checks and the commands. Panel processes show the windows, so
+/// the memory those need is returned when they close.
+async fn run(mode: Mode, events: Sender<Event>, inbox: Receiver<Event>) {
     let mut updates = Updates::default();
     let mut recheck_queued = false;
     let settings_path = Settings::path();
@@ -239,7 +278,10 @@ async fn run(mode: Mode, events: Sender<Event>, inbox: Receiver<Event>, cx: &mut
         eprintln!("Could not create the config directory ({error}).");
     }
     let mut settings = reload(settings_path.as_deref(), Settings::default());
-    let mut window: Option<WindowHandle<Panel>> = None;
+    let mut panels = Panels::new({
+        let events = events.clone();
+        move |id| panels::spawn(panels::command(), id, events.clone())
+    });
     let mut tray = if mode == Mode::Window {
         None
     } else {
@@ -256,6 +298,7 @@ async fn run(mode: Mode, events: Sender<Event>, inbox: Receiver<Event>, cx: &mut
     };
     // Spawning reports an absent tray as an event, so this is true until told otherwise.
     let mut tray_online = tray.is_some();
+    let mut schedule = Schedule::new(settings.check_interval, Instant::now());
     match (&tray, mode) {
         // Fails, so that the service is restarted.
         (None, Mode::Daemon) => std::process::exit(1),
@@ -263,59 +306,60 @@ async fn run(mode: Mode, events: Sender<Event>, inbox: Receiver<Event>, cx: &mut
             let _ = events.try_send(Event::NoTray);
         }
         (Some(_), Mode::Daemon) => {}
-        (Some(_), _) => wait_for_tray(events.clone(), cx),
+        (Some(_), _) => schedule.tray = Some(Instant::now() + TRAY_WAIT),
     }
-    start_check(false, settings.flatpak, events.clone(), cx);
-    let mut timer = Timer::start(settings.check_interval, events.clone(), cx);
+    start_check(false, settings.flatpak, events.clone());
 
-    while let Ok(event) = inbox.recv().await {
+    loop {
+        // The next event, either sent or because its time came.
+        let received = future::or(async { Some(inbox.recv().await) }, async {
+            Timer::at(schedule.deadline()).await;
+            None
+        })
+        .await;
+        let event = match received {
+            Some(Ok(event)) => Some(event),
+            Some(Err(_)) => break,
+            None => schedule.due(Instant::now()),
+        };
+        // What a panel process says is handled like what happens here.
+        let event = match event {
+            Some(Event::Panel(id, message)) => panels.receive(id, message),
+            Some(Event::PanelGone(id)) => panels.gone(id),
+            event => event,
+        };
+        let Some(event) = event else { continue };
         match event {
             Event::TrayOnline(online) => {
                 tray_online = online;
                 if online {
                     // There is something to come back to, so closing a window is not quitting.
-                    cx.update(|cx| cx.set_quit_mode(QuitMode::Explicit));
+                    panels.quit_when_closed = false;
                 }
+                panels.tell(|| ToPanel::TrayOnline(online));
                 continue;
             }
             Event::NoTray if tray_online => continue,
             Event::Show | Event::NoTray => {
-                if event == Event::NoTray {
-                    cx.update(|cx| cx.set_quit_mode(QuitMode::LastWindowClosed));
+                // A panel that was asked for stays; a fallback one collapses.
+                let asked = event == Event::Show;
+                if !asked {
+                    panels.quit_when_closed = true;
                 }
                 let flatpak = settings.flatpak;
                 settings = reload(settings_path.as_deref(), settings);
                 notice_flatpak(flatpak, &settings, &events);
-                timer.set(settings.check_interval, &events, cx);
-                if let Some(handle) = window
-                    && handle
-                        .update(cx, |panel, window, cx| {
-                            panel.set_settings(settings, window, cx);
-                            if event == Event::Show {
-                                panel.show_list(window, cx);
-                            }
-                            window.activate_window();
-                        })
-                        .is_ok()
-                {
-                    continue;
-                }
-                let opened = panel::open(
-                    // A panel that was asked for stays; a fallback one collapses.
-                    event == Event::Show,
-                    events.clone(),
-                    updates.clone(),
+                schedule.set(settings.check_interval, Instant::now());
+                let shown = panels.show(asked, settings, || ToPanel::Open {
+                    stays_open: asked,
+                    tray_online,
+                    updates: updates.clone(),
                     settings,
-                    cx,
-                )
-                .await;
-                match opened {
-                    Ok(handle) => window = Some(handle),
-                    Err(error) => {
-                        eprintln!("Could not open Fedora Updates ({error:#}).");
-                        if event == Event::NoTray {
-                            break;
-                        }
+                });
+                if let Err(error) = shown {
+                    eprintln!("Could not open Fedora Updates ({error}).");
+                    if !asked {
+                        break;
                     }
                 }
                 continue;
@@ -325,12 +369,8 @@ async fn run(mode: Mode, events: Sender<Event>, inbox: Receiver<Event>, cx: &mut
                 let flatpak = settings.flatpak;
                 settings = reload(settings_path.as_deref(), settings);
                 notice_flatpak(flatpak, &settings, &events);
-                timer.set(settings.check_interval, &events, cx);
-                if let Some(handle) = window {
-                    let _ = handle.update(cx, |panel, window, cx| {
-                        panel.set_settings(settings, window, cx);
-                    });
-                }
+                schedule.set(settings.check_interval, Instant::now());
+                panels.tell(|| ToPanel::Settings(settings));
                 // DNF is busy, and a check follows the installation anyway.
                 if updates.installing() {
                     continue;
@@ -339,11 +379,11 @@ async fn run(mode: Mode, events: Sender<Event>, inbox: Receiver<Event>, cx: &mut
                 if !updates.begin() {
                     continue;
                 }
-                start_check(refresh, settings.flatpak, events.clone(), cx);
+                start_check(refresh, settings.flatpak, events.clone());
             }
             Event::Checked(result) => {
                 if finish_check(&mut updates, &mut recheck_queued, result) {
-                    start_check(false, settings.flatpak, events.clone(), cx);
+                    start_check(false, settings.flatpak, events.clone());
                 }
                 // The finished check may have started before they were turned off.
                 if !settings.flatpak {
@@ -354,19 +394,19 @@ async fn run(mode: Mode, events: Sender<Event>, inbox: Receiver<Event>, cx: &mut
                 if !request_recheck(&mut updates, &mut recheck_queued) {
                     continue;
                 }
-                start_check(false, settings.flatpak, events.clone(), cx);
+                start_check(false, settings.flatpak, events.clone());
             }
             Event::FlatpakChanged => {
                 if !settings.flatpak {
                     updates.remove_flatpaks();
                 }
                 if !updates.installing() && request_recheck(&mut updates, &mut recheck_queued) {
-                    start_check(false, settings.flatpak, events.clone(), cx);
+                    start_check(false, settings.flatpak, events.clone());
                 }
             }
             Event::Install(event) => {
                 if follow_install(&mut updates, &mut recheck_queued, &event) {
-                    start_check(false, settings.flatpak, events.clone(), cx);
+                    start_check(false, settings.flatpak, events.clone());
                 }
             }
             Event::Save(change) => {
@@ -382,37 +422,14 @@ async fn run(mode: Mode, events: Sender<Event>, inbox: Receiver<Event>, cx: &mut
                     }
                     None => eprintln!("Could not save settings (no config directory)."),
                 }
-                timer.set(settings.check_interval, &events, cx);
+                schedule.set(settings.check_interval, Instant::now());
             }
             Event::ReloadSettings => {
                 let flatpak = settings.flatpak;
                 settings = reload(settings_path.as_deref(), settings);
                 notice_flatpak(flatpak, &settings, &events);
-                timer.set(settings.check_interval, &events, cx);
-                if let Some(handle) = window {
-                    let _ = handle.update(cx, |panel, window, cx| {
-                        panel.set_settings(settings, window, cx);
-                    });
-                }
-            }
-            Event::FullWindow(full) => {
-                if let Some(old) = window {
-                    let switched = panel::switch(
-                        old,
-                        full,
-                        tray_online,
-                        events.clone(),
-                        updates.clone(),
-                        settings,
-                        cx,
-                    )
-                    .await;
-                    match switched {
-                        Ok(handle) => window = Some(handle),
-                        Err(error) => eprintln!("Could not switch windows ({error:#})."),
-                    }
-                }
-                continue;
+                schedule.set(settings.check_interval, Instant::now());
+                panels.tell(|| ToPanel::Settings(settings));
             }
             Event::Command(command, reply) => {
                 match answer(command, &updates) {
@@ -435,23 +452,18 @@ async fn run(mode: Mode, events: Sender<Event>, inbox: Receiver<Event>, cx: &mut
                 updates.apply_install(&started);
                 // Its own backend, so the authorization ends with this installation.
                 let backend = Arc::new(repo::System::default());
-                let events = events.clone();
-                cx.update(|cx| install::start(backend, system, flatpak, events, cx));
+                thread::spawn(install::job(backend, system, flatpak, events.clone()));
             }
+            // A panel process changes its own window, and what it says was handled above.
+            Event::FullWindow(_) | Event::Panel(..) | Event::PanelGone(_) => continue,
             Event::Quit => {
                 // Lets the reply to `--quit` leave first.
-                cx.background_executor()
-                    .timer(Duration::from_millis(100))
-                    .await;
+                Timer::after(Duration::from_millis(100)).await;
                 break;
             }
         }
 
-        if let Some(handle) = window {
-            let _ = handle.update(cx, |panel, window, cx| {
-                panel.set_updates(updates.clone(), window, cx);
-            });
-        }
+        panels.tell(|| ToPanel::Updates(updates.clone()));
         if let Some(handle) = &tray
             && handle
                 .update(|item| {
@@ -464,12 +476,12 @@ async fn run(mode: Mode, events: Sender<Event>, inbox: Receiver<Event>, cx: &mut
             // The service only ends if the session bus does.
             tray = None;
             tray_online = false;
+            panels.tell(|| ToPanel::TrayOnline(false));
             if mode != Mode::Daemon {
                 let _ = events.try_send(Event::NoTray);
             }
         }
     }
-    cx.update(|cx| cx.quit());
 }
 
 /// What to tell a command, and what to do about it.
@@ -499,29 +511,9 @@ fn answer(command: Command, updates: &Updates) -> Result<(String, Option<Event>)
     }
 }
 
-fn wait_for_tray(events: Sender<Event>, cx: &AsyncApp) {
-    cx.spawn(async move |cx| {
-        cx.background_executor().timer(TRAY_WAIT).await;
-        let _ = events.try_send(Event::NoTray);
-    })
-    .detach();
-}
-
-fn schedule_checks(interval: Duration, events: Sender<Event>, cx: &AsyncApp) -> Task<()> {
-    cx.spawn(async move |cx| {
-        loop {
-            cx.background_executor().timer(interval).await;
-            if events.try_send(Event::Check { refresh: false }).is_err() {
-                break;
-            }
-        }
-    })
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use gpui::TestAppContext;
 
     #[test]
     fn only_one_known_option_is_accepted() {
@@ -579,18 +571,20 @@ mod tests {
         assert!(next(Command::Check, &updates).is_err());
     }
 
-    #[gpui::test]
-    fn the_tray_is_given_time_to_appear(cx: &mut TestAppContext) {
-        let (tx, rx) = async_channel::unbounded();
-        wait_for_tray(tx, &cx.update(|cx| cx.to_async()));
-        cx.run_until_parked();
-        cx.executor()
-            .advance_clock(TRAY_WAIT - Duration::from_secs(1));
-        cx.run_until_parked();
-        assert!(rx.is_empty());
-        cx.executor().advance_clock(Duration::from_secs(1));
-        cx.run_until_parked();
-        assert_eq!(rx.try_recv().unwrap(), Event::NoTray);
+    #[test]
+    fn the_tray_is_given_time_to_appear() {
+        let start = Instant::now();
+        let mut schedule = Schedule::new(settings::DEFAULT_INTERVAL, start);
+        schedule.tray = Some(start + TRAY_WAIT);
+        assert_eq!(schedule.deadline(), start + TRAY_WAIT);
+        assert_eq!(
+            schedule.due(start + TRAY_WAIT - Duration::from_secs(1)),
+            None
+        );
+        assert_eq!(schedule.due(start + TRAY_WAIT), Some(Event::NoTray));
+        // Only once.
+        assert_eq!(schedule.due(start + TRAY_WAIT), None);
+        assert_eq!(schedule.deadline(), start + settings::DEFAULT_INTERVAL);
     }
 
     #[test]
@@ -649,32 +643,30 @@ mod tests {
         assert_eq!(rx.try_recv().unwrap(), Event::FlatpakChanged);
     }
 
-    #[gpui::test]
-    fn automatic_checks_repeat_at_the_interval_without_forcing_a_refresh(cx: &mut TestAppContext) {
-        let (tx, rx) = async_channel::unbounded();
-        let app = cx.update(|cx| cx.to_async());
-        let mut timer = Timer::start(settings::DEFAULT_INTERVAL, tx.clone(), &app);
-        let wait = |seconds| {
-            cx.run_until_parked();
-            cx.executor().advance_clock(Duration::from_secs(seconds));
-            cx.run_until_parked();
-            rx.try_recv().ok()
-        };
+    #[test]
+    fn automatic_checks_repeat_at_the_interval_without_forcing_a_refresh() {
+        let start = Instant::now();
+        let at = |seconds| start + Duration::from_secs(seconds);
         let check = Some(Event::Check { refresh: false });
-        for _ in 0..2 {
-            assert_eq!(wait(1799), None);
-            assert_eq!(wait(1), check);
+        let mut schedule = Schedule::new(settings::DEFAULT_INTERVAL, start);
+        for due in [1800, 3600] {
+            assert_eq!(schedule.deadline(), at(due));
+            assert_eq!(schedule.due(at(due - 1)), None);
+            assert_eq!(schedule.due(at(due)), check);
         }
 
         // Rereading an unchanged interval does not restart the countdown.
-        assert_eq!(wait(1000), None);
-        timer.set(settings::DEFAULT_INTERVAL, &tx, &app);
-        assert_eq!(wait(800), check);
+        schedule.set(settings::DEFAULT_INTERVAL, at(4600));
+        assert_eq!(schedule.due(at(5400)), check);
 
-        // A new interval replaces the old timer.
-        timer.set(Duration::from_secs(600), &tx, &app);
-        assert_eq!(wait(599), None);
-        assert_eq!(wait(1), check);
-        assert_eq!(wait(600), check);
+        // A new interval replaces the old countdown.
+        schedule.set(Duration::from_secs(600), at(5400));
+        assert_eq!(schedule.due(at(5999)), None);
+        assert_eq!(schedule.due(at(6000)), check);
+
+        // Waking late, as after a sleep, brings one check rather than a burst.
+        assert_eq!(schedule.due(at(10_000)), check);
+        assert_eq!(schedule.due(at(10_000)), None);
+        assert_eq!(schedule.deadline(), at(10_600));
     }
 }

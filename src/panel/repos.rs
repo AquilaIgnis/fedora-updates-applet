@@ -213,6 +213,8 @@ impl Panel {
         self.resize(window, cx);
         let backend = self.backend.clone();
         let events = self.events.clone();
+        // A closed panel's process waits for the change, though not for the listing.
+        let running = self.jobs.start();
         cx.spawn_in(window, async move |this, cx| {
             let (changed, listed) = cx
                 .background_spawn(async move {
@@ -221,6 +223,7 @@ impl Panel {
                     if changed.is_ok() {
                         let _ = events.try_send(Event::ReposChanged);
                     }
+                    drop(running);
                     (changed, backend.list(kind))
                 })
                 .await;
@@ -794,9 +797,13 @@ pub(super) mod tests {
                 // The pointer leaves for the password dialog.
                 panel.hovered = false;
                 assert!(panel.expanded());
+                assert!(panel.jobs.running());
             })
             .unwrap();
         cx.run_until_parked();
+        handle
+            .update(&mut cx, |panel, _, _| assert!(!panel.jobs.running()))
+            .unwrap();
         assert_eq!(
             *backend.calls.lock().unwrap(),
             [(Kind::Copr, Verb::Disable, id(0))]

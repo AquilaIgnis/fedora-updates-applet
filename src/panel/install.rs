@@ -48,14 +48,14 @@ impl Panel {
         // Shown at once, which also stops a second click.
         self.updates.apply_install(&started);
         let _ = self.events.try_send(Event::Install(started));
-        // Outlives the panel.
-        install::start(
-            self.backend.clone(),
-            system,
-            flatpak,
-            self.events.clone(),
-            cx,
-        );
+        // Outlives the panel, whose process waits for it.
+        let running = self.jobs.start();
+        let job = install::job(self.backend.clone(), system, flatpak, self.events.clone());
+        cx.background_spawn(async move {
+            job();
+            drop(running);
+        })
+        .detach();
         self.resize(window, cx);
     }
 
@@ -219,6 +219,21 @@ mod tests {
                 flatpak: false
             }
         ));
+    }
+
+    #[gpui::test]
+    fn an_installation_is_counted_until_it_is_done(cx: &mut TestAppContext) {
+        let (handle, mut cx, _rx) = open(cx, state(true), Arc::default());
+        handle
+            .update(&mut cx, |panel, window, cx| {
+                panel.install(window, cx);
+                assert!(panel.jobs.running());
+            })
+            .unwrap();
+        cx.run_until_parked();
+        handle
+            .update(&mut cx, |panel, _, _| assert!(!panel.jobs.running()))
+            .unwrap();
     }
 
     #[gpui::test]

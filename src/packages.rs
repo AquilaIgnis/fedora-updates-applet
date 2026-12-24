@@ -6,6 +6,8 @@
 
 use std::{cmp::Ordering, fmt};
 
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
 /// One update, borrowed from a [`Packages`] list.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Package<'a> {
@@ -149,6 +151,36 @@ impl<'a> FromIterator<Package<'a>> for Packages {
 impl<'a> From<Vec<Package<'a>>> for Packages {
     fn from(packages: Vec<Package<'a>>) -> Self {
         packages.into_iter().collect()
+    }
+}
+
+/// As a list of packages, which is rebuilt on the other side.
+impl Serialize for Packages {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        fn fields(p: Package<'_>) -> (&str, &str, &str, &str, Option<&str>) {
+            (p.name, p.arch, p.version, p.repo, p.app_id)
+        }
+        serializer.collect_seq(self.iter().map(fields))
+    }
+}
+
+impl<'de> Deserialize<'de> for Packages {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        // Owned, as text with escapes cannot be borrowed.
+        let rows =
+            Vec::<(String, String, String, String, Option<String>)>::deserialize(deserializer)?;
+        let mut packages = Self::default();
+        for (name, arch, version, repo, app_id) in &rows {
+            packages.push(Package {
+                name,
+                arch,
+                version,
+                repo,
+                app_id: app_id.as_deref(),
+            });
+        }
+        packages.shrink_to_fit();
+        Ok(packages)
     }
 }
 

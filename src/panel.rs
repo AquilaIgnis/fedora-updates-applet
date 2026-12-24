@@ -1,8 +1,15 @@
 mod flatpak;
 mod install;
+pub mod process;
 mod repos;
 
-use std::{sync::Arc, time::Duration};
+use std::{
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
+    time::Duration,
+};
 
 use async_channel::Sender;
 use gpui::{
@@ -214,9 +221,35 @@ async fn open_at(
     }
 }
 
+/// Counts what the panel started that must be seen through, such as an installation, so that
+/// its process does not exit under it.
+#[derive(Clone, Default)]
+struct Jobs(Arc<AtomicUsize>);
+
+/// Held by a job until it is done.
+struct Running(Arc<AtomicUsize>);
+
+impl Jobs {
+    fn start(&self) -> Running {
+        self.0.fetch_add(1, Ordering::SeqCst);
+        Running(self.0.clone())
+    }
+
+    fn running(&self) -> bool {
+        self.0.load(Ordering::SeqCst) != 0
+    }
+}
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
 /// What moves to the panel that replaces this one.
 struct Carried {
     backend: Arc<dyn Backend>,
+    jobs: Jobs,
     settings_open: bool,
     /// COPR, other repositories, Flatpak.
     collapsed: [bool; 3],
@@ -236,6 +269,7 @@ pub struct Panel {
     hovered: bool,
     /// Owned by the panel, so closing it gives up any root authorization.
     backend: Arc<dyn Backend>,
+    jobs: Jobs,
     repos: repos::Repos,
     flatpak: flatpak::Section,
     /// The repository rows a full window has space for. `None` in the small panel.
@@ -274,6 +308,7 @@ impl Panel {
             settings_open: false,
             hovered: false,
             backend: Arc::new(repo::System::default()),
+            jobs: Jobs::default(),
             repos: Default::default(),
             flatpak: Default::default(),
             window_rows: None,
@@ -289,6 +324,7 @@ impl Panel {
     fn carried(&self) -> Carried {
         Carried {
             backend: self.backend.clone(),
+            jobs: self.jobs.clone(),
             settings_open: self.settings_open,
             collapsed: self.collapsed(),
         }
@@ -296,6 +332,7 @@ impl Panel {
 
     fn restore(&mut self, carried: Carried, window: &mut Window, cx: &mut Context<Self>) {
         self.backend = carried.backend;
+        self.jobs = carried.jobs;
         self.set_collapsed(carried.collapsed);
         self.settings_open = carried.settings_open;
         if self.settings_open {

@@ -2,6 +2,7 @@
 """Memory, CPU and size of the whole applet, measured in a desktop of its own.
 
     python3 benchit/applet.py [LABEL=]BINARY... [--runs N] [--packages N] [--cycles N]
+        [--checks N]
 
 Give more than one binary to compare them side by side, for example against commit 243dbcc:
 
@@ -38,7 +39,7 @@ from gi.repository import Gio, GLib  # noqa: E402
 
 NAME = "local.FedoraUpdatesApplet"
 PATH = "/local/FedoraUpdatesApplet"
-ESCAPE, CONTROL, COMMA = 0xFF1B, 0xFFE3, 0x2C
+ESCAPE, SHIFT, CONTROL, COMMA = 0xFF1B, 0xFFE1, 0xFFE3, 0x2C
 
 BUS_CONFIG = """<!DOCTYPE busconfig PUBLIC "-//freedesktop//DTD D-Bus Bus Configuration 1.0//EN"
  "http://www.freedesktop.org/standards/dbus/1.0/busconfig.dtd">
@@ -235,6 +236,8 @@ esac
         self.input = self.call("org.gnome.Mutter.RemoteDesktop", "/org/gnome/Mutter/RemoteDesktop",
                                "org.gnome.Mutter.RemoteDesktop", "CreateSession")[0]
         self.session("Start")
+        # The virtual keyboard appears with the first key, which no window then receives.
+        self.press(SHIFT)
 
     def fixture(self, name, text):
         path = f"{self.root}/{name}"
@@ -290,6 +293,7 @@ class Applet:
                        "--bind", f"{desktop.root}/flatpak", "/usr/bin/flatpak",
                        self.binary, "--daemon"],
                       env=environment, stderr=open(self.log, "w"), stdout=subprocess.DEVNULL)
+        self.tail, self.unread, self.attached = open(self.log, "rb"), b"", 0
         wait_for("the applet", lambda: desktop.has_owner(NAME))
         wait_for("the first check",
                  lambda: f"{desktop.total} updates" in self.ask("Status"))
@@ -341,12 +345,37 @@ class Applet:
             total["threads"] += int(status["Threads"])
             total["processes"] += 1
             ticks = os.sysconf("SC_CLK_TCK")
-            total["cpu"] += (int(stat[11]) + int(stat[12])) * 1000 // ticks
+            # Including children that have ended, such as closed panel processes.
+            total["cpu"] += sum(map(int, stat[11:15])) * 1000 // ticks
         return total
 
+    def frames(self):
+        """How many buffers have been attached to a surface, reading only what is new, so
+        that watching the log does not slow down what is being timed."""
+        pattern = b".attach(wl_buffer"
+        data = self.unread + self.tail.read()
+        self.attached += data.count(pattern)
+        # Shorter than the pattern, so a match split between two reads is counted once.
+        self.unread = data[1 - len(pattern):]
+        return self.attached
+
     def open(self):
+        """Shows the panel and returns the milliseconds until its first frame."""
+        before = self.frames()
+        start = time.monotonic()
         self.ask("Show")
+        deadline = start + 30
+        while self.frames() == before:
+            if time.monotonic() > deadline:
+                raise SystemExit("Timed out waiting for the panel.")
+            time.sleep(0.002)
+        elapsed = round((time.monotonic() - start) * 1000)
         wait_for("the panel", lambda: self.windows() == 1)
+        return elapsed
+
+    def check(self):
+        self.ask("Check")
+        wait_for("the check", lambda: "Checking for updates" not in self.ask("Status"))
 
     def dismiss(self, keys):
         for _ in range(keys):
@@ -391,18 +420,24 @@ def run(binary, options):
 
         note("tray, idle")
         states["--status command"] = {"rss": peak_of(desktop, binary, "--status")}
-        applet.open()
+        first = applet.open()
         note("panel open")
+        states["panel open"]["open_ms"] = first
         desktop.press(CONTROL, COMMA)
         note("settings open", 2.0)
         applet.dismiss(2)
         note("panel closed")
+        reopens = []
         for _ in range(options.cycles):
-            applet.open()
+            reopens.append(applet.open())
             time.sleep(1.0)
             applet.dismiss(1)
             time.sleep(0.5)
         note(f"closed, {options.cycles} reopens")
+        states[f"closed, {options.cycles} reopens"]["open_ms"] = statistics.median_low(reopens)
+        for _ in range(options.checks):
+            applet.check()
+        note(f"then {options.checks} checks")
         applet.ask("Quit")
         return states
     finally:
@@ -427,8 +462,9 @@ def report(names, results, sizes):
     row("binary on disk", [f"{size / 1e6:.1f}" for size in sizes], " MB")
     for state in results[0]:
         print(state)
-        for key, label, unit in (("private_dirty", "private dirty", " MB"), ("pss", "PSS", " MB"),
-                                 ("rss", "RSS", " MB"), ("peak_rss", "peak RSS so far", " MB"),
+        for key, label, unit in (("open_ms", "first frame after Show", " ms"),
+                                 ("private_dirty", "private dirty", " MB"), ("pss", "PSS", " MB"),
+                                 ("rss", "RSS", " MB"), ("peak_rss", "peak RSS of live processes", " MB"),
                                  ("threads", "threads", ""),
                                  ("processes", "processes", ""), ("cpu", "CPU time so far", " ms")):
             if key not in results[0][state]:
@@ -445,6 +481,7 @@ def main():
     parser.add_argument("--packages", type=int, default=300)
     parser.add_argument("--flatpaks", type=int, default=10)
     parser.add_argument("--cycles", type=int, default=10, help="extra open and close cycles")
+    parser.add_argument("--checks", type=int, default=30, help="further checks at the end")
     parser.add_argument("--json", help="also write the results here")
     parser.add_argument("--keep-log", help="copy the applet's stderr here")
     options = parser.parse_args()

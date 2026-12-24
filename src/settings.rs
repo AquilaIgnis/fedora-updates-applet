@@ -11,6 +11,8 @@ use std::{
     time::Duration,
 };
 
+use serde::{Deserialize, Serialize};
+
 use crate::config::Config;
 
 pub const DEFAULT_INTERVAL: Duration = Duration::from_secs(30 * 60);
@@ -18,7 +20,7 @@ pub const DEFAULT_INTERVAL: Duration = Duration::from_secs(30 * 60);
 const MIN_INTERVAL: Duration = Duration::from_secs(5 * 60);
 const MAX_INTERVAL: Duration = Duration::from_secs(7 * 24 * 60 * 60);
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Theme {
     #[default]
     Light,
@@ -29,7 +31,7 @@ pub enum Theme {
 macro_rules! colors {
     ($($(#[$doc:meta])* $key:ident,)+) => {
         /// The user's replacements for one theme's colors, as 0xRRGGBB.
-        #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+        #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
         pub struct Colors {
             $($(#[$doc])* pub $key: Option<u32>,)+
         }
@@ -78,7 +80,7 @@ colors! {
     control_active,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Settings {
     /// `None` follows the desktop's color scheme preference.
     pub theme: Option<Theme>,
@@ -194,7 +196,7 @@ impl Settings {
 }
 
 /// A choice made in the panel.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Change {
     Theme(Option<Theme>),
     CheckInterval(Duration),
