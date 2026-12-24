@@ -35,6 +35,10 @@ impl Tray for Indicator {
         format!("Fedora Updates · {}", self.updates.summary())
     }
 
+    fn icon_name(&self) -> String {
+        icons::theme_name(&self.updates).into()
+    }
+
     fn icon_pixmap(&self) -> Vec<ksni::Icon> {
         vec![icons::tray_icon(&self.updates)]
     }
@@ -155,6 +159,31 @@ mod tests {
                 .0
                 .contains(&[255, 0x26, 0x5a, 0xd7])
         );
+    }
+
+    #[test]
+    fn every_state_names_a_theme_icon_and_keeps_a_fallback_image() {
+        let mut tray = Indicator::new(async_channel::unbounded().0);
+        let check = |tray: &Indicator, name: &str| {
+            assert_eq!(tray.icon_name(), name);
+            assert_eq!(tray.icon_pixmap()[0].data.len(), 48 * 48 * 4);
+        };
+        check(&tray, "view-refresh");
+        for (report, name) in [
+            (
+                Report::Complete(vec![package("rpm")]),
+                "software-update-available",
+            ),
+            (Report::Complete(vec![]), "emblem-default"),
+            (
+                Report::Partial(vec![package("rpm")], "Offline".into()),
+                "dialog-warning",
+            ),
+            (Report::Failed("Offline".into()), "dialog-error"),
+        ] {
+            tray.updates.finish(report);
+            check(&tray, name);
+        }
     }
 
     #[test]
