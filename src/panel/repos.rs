@@ -2,7 +2,7 @@
 
 use gpui::{Context, FontWeight, UniformListScrollHandle, Window, div, prelude::*, px, rgb};
 
-use super::{COLUMNS, Panel, RADIUS, ROW, ScrollIndicator, Tip, WARNING};
+use super::{COLUMNS, Panel, ROW, ScrollIndicator, Tip, WARNING};
 use crate::{
     Event,
     icons::{self, glyph},
@@ -11,13 +11,24 @@ use crate::{
 use gpui::accesskit::{Role, Toggled};
 
 /// The most rows one section shows before it scrolls.
-const VISIBLE: usize = 5;
-/// The rows both sections share, so the panel stays on screen.
+pub(super) const VISIBLE: usize = 5;
+/// The rows all sections share, so the panel stays on screen.
 const SHARED: usize = 6;
-/// What a section keeps when the other one is long.
-const HALF: usize = SHARED / 2;
-/// The tallest the two sections get together, each with an error.
-pub(super) const MAX_HEIGHT: f32 = 2. * (COLUMNS + WARNING) + ROW * SHARED as f32;
+/// The tallest the sections get together. Flatpak has no error banner of its own.
+pub(super) const MAX_HEIGHT: f32 = 2. * (COLUMNS + WARNING) + COLUMNS + ROW * SHARED as f32;
+
+/// Takes rows from whichever section has most until they fit. In order: COPR, other
+/// repositories, Flatpak.
+pub(super) fn share(mut wanted: [usize; 3]) -> [usize; 3] {
+    while wanted.iter().sum::<usize>() > SHARED {
+        // The last of equals gives way first.
+        let largest = (0..wanted.len())
+            .max_by_key(|&i| wanted[i])
+            .unwrap_or_default();
+        wanted[largest] -= 1;
+    }
+    wanted
+}
 
 /// What differs between the sections.
 struct Labels {
@@ -107,25 +118,26 @@ impl Repos {
     fn section_mut(&mut self, kind: Kind) -> &mut Section {
         &mut self.sections[kind as usize]
     }
+}
 
-    /// The rows a section shows, which shrinks while the other one needs room.
-    fn rows(&self, kind: Kind) -> usize {
-        let other = self.sections[1 - kind as usize].wanted();
-        let room = SHARED.saturating_sub(other).max(HALF);
-        self.section(kind).wanted().min(room)
+impl Panel {
+    /// The rows each section shows, which shrink while others need room.
+    fn section_rows(&self) -> [usize; 3] {
+        let [copr, external] = Kind::ALL.map(|kind| self.repos.section(kind).wanted());
+        share([copr, external, self.flatpak.wanted()])
     }
 
-    pub fn height(&self) -> f32 {
-        Kind::ALL
+    pub(super) fn sections_height(&self) -> f32 {
+        let errors = Kind::ALL
             .into_iter()
-            .map(|kind| {
-                let error = match self.section(kind).error {
-                    Some(_) => WARNING,
-                    None => 0.,
-                };
-                COLUMNS + error + ROW * self.rows(kind) as f32
-            })
-            .sum()
+            .filter(|&kind| self.repos.section(kind).error.is_some())
+            .count();
+        let rows: usize = self.section_rows().iter().sum();
+        COLUMNS * 3. + WARNING * errors as f32 + ROW * rows as f32
+    }
+
+    pub(super) fn flatpak_rows(&self) -> usize {
+        self.section_rows()[2]
     }
 }
 
@@ -217,9 +229,6 @@ impl Panel {
         } else {
             icons::CHEVRON_RIGHT
         };
-        // The last section reaches the panel's rounded corners.
-        let bottom = kind == Kind::External;
-        let header_is_last = bottom && !open && section.error.is_none();
         div()
             .flex()
             .flex_col()
@@ -242,7 +251,6 @@ impl Panel {
                     // Keeps the two headers apart when the first is collapsed.
                     .border_t_1()
                     .border_color(rgb(palette.line))
-                    .when(header_is_last, |header| header.rounded_b(px(RADIUS - 1.)))
                     .text_size(px(12.))
                     .text_color(rgb(palette.header_text))
                     .font_weight(FontWeight::SEMIBOLD)
@@ -268,7 +276,6 @@ impl Panel {
                     div()
                         .id(labels.error)
                         .debug_selector(|| labels.error.into())
-                        .when(bottom && !open, |banner| banner.rounded_b(px(RADIUS - 1.)))
                         .h(px(WARNING))
                         .flex_shrink_0()
                         .overflow_y_scroll()
@@ -306,7 +313,7 @@ impl Panel {
                     )
                     .track_scroll(&section.scroll)
                     .with_decoration(ScrollIndicator(palette.scroll_thumb))
-                    .h(px(ROW * self.repos.rows(kind) as f32)),
+                    .h(px(ROW * self.section_rows()[kind as usize] as f32)),
                 )
             })
     }
@@ -467,6 +474,7 @@ impl Panel {
 pub(super) mod tests {
     use super::*;
     use crate::{
+        flatpak::Remote,
         panel::tests::panel_with_events,
         repo::{Backend, Entry, Kind, Verb},
         updates::Updates,
@@ -478,9 +486,11 @@ pub(super) mod tests {
     #[derive(Default)]
     pub(in crate::panel) struct Fake {
         /// In `Kind::ALL` order.
-        repos: Mutex<[Vec<Entry>; 2]>,
-        calls: Mutex<Vec<(Kind, Verb, String)>>,
-        refusal: Option<String>,
+        pub repos: Mutex<[Vec<Entry>; 2]>,
+        pub calls: Mutex<Vec<(Kind, Verb, String)>>,
+        pub refusal: Option<String>,
+        pub remotes: Vec<Remote>,
+        pub remote_listings: Mutex<usize>,
     }
 
     impl Backend for Fake {
@@ -500,6 +510,11 @@ pub(super) mod tests {
                 repo.enabled = verb == Verb::Enable;
             }
             Ok(())
+        }
+
+        fn remotes(&self) -> Result<Vec<Remote>, String> {
+            *self.remote_listings.lock().unwrap() += 1;
+            Ok(self.remotes.clone())
         }
     }
 
@@ -582,7 +597,7 @@ pub(super) mod tests {
 
     #[gpui::test]
     fn settings_grow_with_the_repositories_up_to_five_rows(cx: &mut TestAppContext) {
-        for (count, expected) in [(0, 366.), (2, 420.), (11, 582.)] {
+        for (count, expected) in [(0, 398.), (2, 452.), (11, 614.)] {
             let (handle, mut cx, _) = open(cx, true, fake(count, None));
             cx.simulate_keystrokes("ctrl-,");
             cx.run_until_parked();
@@ -642,7 +657,7 @@ pub(super) mod tests {
             [(Kind::Copr, Verb::Remove, id(0))]
         );
         assert_eq!(next_change(&rx), Some(Event::ReposChanged));
-        assert_eq!(height(&mut cx, handle), size(px(440.), px(366.)));
+        assert_eq!(height(&mut cx, handle), size(px(440.), px(398.)));
         assert!(cx.debug_bounds("repo-delete-1").is_none());
     }
 
@@ -655,7 +670,7 @@ pub(super) mod tests {
         click(&mut cx, "repo-toggle-0");
         assert_eq!(next_change(&rx), None);
         assert!(cx.debug_bounds("repo-error").is_some());
-        assert_eq!(height(&mut cx, handle), size(px(440.), px(424.)));
+        assert_eq!(height(&mut cx, handle), size(px(440.), px(456.)));
 
         // Reopening settings starts clean.
         click(&mut cx, "settings");
@@ -668,7 +683,7 @@ pub(super) mod tests {
     fn the_header_collapses_the_list_and_remembers_it(cx: &mut TestAppContext) {
         let backend = fake(2, None);
         let (handle, mut cx, rx) = open(cx, true, backend.clone());
-        let (expanded, collapsed) = (size(px(440.), px(420.)), size(px(440.), px(312.)));
+        let (expanded, collapsed) = (size(px(440.), px(452.)), size(px(440.), px(344.)));
         click(&mut cx, "settings");
         assert_eq!(height(&mut cx, handle), expanded);
 
@@ -695,13 +710,13 @@ pub(super) mod tests {
         let (handle, mut cx, _rx) = open(cx, true, fake(2, None));
         cx.simulate_keystrokes("c ctrl-,");
         cx.run_until_parked();
-        assert_eq!(height(&mut cx, handle), size(px(440.), px(420.)));
+        assert_eq!(height(&mut cx, handle), size(px(440.), px(452.)));
         cx.simulate_keystrokes("c");
         cx.run_until_parked();
-        assert_eq!(height(&mut cx, handle), size(px(440.), px(312.)));
+        assert_eq!(height(&mut cx, handle), size(px(440.), px(344.)));
         cx.simulate_keystrokes("c");
         cx.run_until_parked();
-        assert_eq!(height(&mut cx, handle), size(px(440.), px(420.)));
+        assert_eq!(height(&mut cx, handle), size(px(440.), px(452.)));
     }
 
     #[gpui::test]
@@ -717,7 +732,7 @@ pub(super) mod tests {
             .unwrap();
         cx.run_until_parked();
         // The header and the error banner, with no rows.
-        assert_eq!(height(&mut cx, handle), size(px(440.), px(370.)));
+        assert_eq!(height(&mut cx, handle), size(px(440.), px(402.)));
     }
 
     #[gpui::test]
@@ -776,7 +791,7 @@ pub(super) mod tests {
             let (handle, mut cx, _rx) = open(cx, true, both(copr, external));
             cx.simulate_keystrokes("ctrl-,");
             cx.run_until_parked();
-            let expected = 258. + 54. * rows as f32;
+            let expected = 290. + 54. * rows as f32;
             assert_eq!(
                 height(&mut cx, handle),
                 size(px(440.), px(expected)),
@@ -785,7 +800,7 @@ pub(super) mod tests {
             // A collapsed section gives its room to the other.
             cx.simulate_keystrokes("c");
             cx.run_until_parked();
-            let expected = 258. + 54. * external.clamp(1, 5) as f32;
+            let expected = 290. + 54. * external.clamp(1, 5) as f32;
             assert_eq!(height(&mut cx, handle), size(px(440.), px(expected)));
         }
     }
@@ -795,7 +810,7 @@ pub(super) mod tests {
         let (handle, mut cx, _rx) = open(cx, true, both(2, 2));
         cx.simulate_keystrokes("ctrl-, e");
         cx.run_until_parked();
-        assert_eq!(height(&mut cx, handle), size(px(440.), px(366.)));
+        assert_eq!(height(&mut cx, handle), size(px(440.), px(398.)));
     }
 
     #[cfg(debug_assertions)]

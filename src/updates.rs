@@ -48,6 +48,14 @@ impl Updates {
         self.last_checked = Some(jiff::Zoned::now().strftime("%H:%M").to_string());
     }
 
+    /// Drops Flatpak entries once the user turns those checks off.
+    pub fn remove_flatpaks(&mut self) {
+        if self.packages.iter().any(|package| package.app_id.is_some()) {
+            let kept = self.packages.iter().filter(|p| p.app_id.is_none());
+            self.packages = kept.cloned().collect();
+        }
+    }
+
     pub fn summary(&self) -> String {
         match self.phase {
             Phase::Checking => "Checking for updates…".into(),
@@ -72,12 +80,25 @@ pub fn package(name: &str) -> Package {
         arch: "x86_64".into(),
         version: "2.0-1.fc45".into(),
         repo: "updates".into(),
+        app_id: None,
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn flatpaks_can_be_dropped_without_touching_packages() {
+        let mut state = Updates::default();
+        let app = Package {
+            app_id: Some("org.example.App//stable".into()),
+            ..package("app")
+        };
+        state.finish(Report::Complete(vec![package("rpm"), app]));
+        state.remove_flatpaks();
+        assert_eq!(&*state.packages, &[package("rpm")]);
+    }
 
     #[test]
     fn checks_do_not_overlap_and_failures_preserve_the_last_results() {

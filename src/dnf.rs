@@ -6,6 +6,8 @@ pub struct Package {
     pub arch: String,
     pub version: String,
     pub repo: String,
+    /// `application//branch` of a Flatpak. RPMs have none.
+    pub app_id: Option<String>,
 }
 
 #[derive(Debug, PartialEq)]
@@ -118,6 +120,7 @@ fn parse(stdout: &[u8]) -> Result<Vec<Package>, String> {
             arch: arch.into(),
             version: version.into(),
             repo: repo.into(),
+            app_id: None,
         });
     }
     packages.sort_by(|a, b| (&a.name, &a.arch).cmp(&(&b.name, &b.arch)));

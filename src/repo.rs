@@ -8,6 +8,7 @@ use std::{
 
 use crate::{
     copr, external,
+    flatpak::{self, Remote},
     session::{Failure, Session},
 };
 
@@ -84,6 +85,8 @@ pub trait Backend: Send + Sync {
     fn list(&self, kind: Kind) -> Result<Vec<Entry>, String>;
     /// Changes a repository, asking polkit for authorization if not yet held.
     fn apply(&self, kind: Kind, verb: Verb, id: &str) -> Result<(), String>;
+    /// The Flatpak remotes, which are only shown.
+    fn remotes(&self) -> Result<Vec<Remote>, String>;
 }
 
 /// The real system. Dropping it ends the root helper, and with it the authorization.
@@ -117,6 +120,10 @@ impl Backend for System {
     fn apply(&self, kind: Kind, verb: Verb, id: &str) -> Result<(), String> {
         let mut slot = self.session.lock().unwrap_or_else(PoisonError::into_inner);
         request(&mut slot, Session::pkexec, &request_line(kind, verb, id))
+    }
+
+    fn remotes(&self) -> Result<Vec<Remote>, String> {
+        flatpak::remotes()
     }
 }
 

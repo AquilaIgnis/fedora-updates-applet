@@ -2,6 +2,7 @@ mod config;
 mod copr;
 mod dnf;
 mod external;
+mod flatpak;
 mod helper;
 mod icons;
 mod panel;
@@ -27,11 +28,15 @@ use updates::Updates;
 enum Event {
     Show,
     TrayLost,
-    Check { refresh: bool },
+    Check {
+        refresh: bool,
+    },
     Save(Change),
     ReloadSettings,
     Checked(dnf::Report),
     ReposChanged,
+    /// Flatpak checks were turned on or off.
+    FlatpakChanged,
     Quit,
 }
 
@@ -72,9 +77,16 @@ fn main() -> ExitCode {
     ExitCode::SUCCESS
 }
 
-fn start_check(refresh: bool, events: Sender<Event>, cx: &AsyncApp) {
+fn start_check(refresh: bool, flatpaks: bool, events: Sender<Event>, cx: &AsyncApp) {
+    let rpms = cx.background_spawn(async move { dnf::check(refresh) });
+    // Flatpak is not run at all while its checks are off.
+    let apps = flatpaks.then(|| cx.background_spawn(async { flatpak::updates() }));
     cx.background_spawn(async move {
-        let _ = events.try_send(Event::Checked(dnf::check(refresh)));
+        let mut report = rpms.await;
+        if let Some(apps) = apps {
+            report = flatpak::merge(report, apps.await);
+        }
+        let _ = events.try_send(Event::Checked(report));
     })
     .detach();
 }
@@ -100,6 +112,13 @@ fn reload(path: Option<&Path>, current: Settings) -> Settings {
             .ok()
     })
     .unwrap_or(current)
+}
+
+/// Asks for a new check if the Flatpak choice is no longer what it was.
+fn notice_flatpak(before: bool, settings: &Settings, events: &Sender<Event>) {
+    if settings.flatpak != before {
+        let _ = events.try_send(Event::FlatpakChanged);
+    }
 }
 
 /// The repeating update check. Dropping it stops the checks.
@@ -149,7 +168,7 @@ async fn run(window_only: bool, cx: &mut AsyncApp) {
     if tray.is_none() {
         let _ = events.try_send(Event::TrayLost);
     }
-    start_check(false, events.clone(), cx);
+    start_check(false, settings.flatpak, events.clone(), cx);
     let mut timer = Timer::start(settings.check_interval, events.clone(), cx);
 
     while let Ok(event) = inbox.recv().await {
@@ -159,7 +178,9 @@ async fn run(window_only: bool, cx: &mut AsyncApp) {
                     tray = None;
                     cx.update(|cx| cx.set_quit_mode(QuitMode::LastWindowClosed));
                 }
+                let flatpak = settings.flatpak;
                 settings = reload(settings_path.as_deref(), settings);
+                notice_flatpak(flatpak, &settings, &events);
                 timer.set(settings.check_interval, &events, cx);
                 if let Some(handle) = window
                     && handle
@@ -197,22 +218,36 @@ async fn run(window_only: bool, cx: &mut AsyncApp) {
                 if !updates.begin() {
                     continue;
                 }
-                start_check(refresh, events.clone(), cx);
+                start_check(refresh, settings.flatpak, events.clone(), cx);
             }
             Event::Checked(result) => {
                 if finish_check(&mut updates, &mut recheck_queued, result) {
-                    start_check(false, events.clone(), cx);
+                    start_check(false, settings.flatpak, events.clone(), cx);
+                }
+                // The finished check may have started before they were turned off.
+                if !settings.flatpak {
+                    updates.remove_flatpaks();
                 }
             }
             Event::ReposChanged => {
                 if !request_recheck(&mut updates, &mut recheck_queued) {
                     continue;
                 }
-                start_check(false, events.clone(), cx);
+                start_check(false, settings.flatpak, events.clone(), cx);
+            }
+            Event::FlatpakChanged => {
+                if !settings.flatpak {
+                    updates.remove_flatpaks();
+                }
+                if request_recheck(&mut updates, &mut recheck_queued) {
+                    start_check(false, settings.flatpak, events.clone(), cx);
+                }
             }
             Event::Save(change) => {
                 // Applied in memory first, so it holds even if saving fails.
+                let flatpak = settings.flatpak;
                 change.apply(&mut settings);
+                notice_flatpak(flatpak, &settings, &events);
                 match &settings_path {
                     Some(path) => {
                         if let Err(error) = change.save(path) {
@@ -225,7 +260,9 @@ async fn run(window_only: bool, cx: &mut AsyncApp) {
                 continue;
             }
             Event::ReloadSettings => {
+                let flatpak = settings.flatpak;
                 settings = reload(settings_path.as_deref(), settings);
+                notice_flatpak(flatpak, &settings, &events);
                 timer.set(settings.check_interval, &events, cx);
                 if let Some(handle) = window {
                     let _ = handle.update(cx, |panel, window, cx| {
@@ -283,6 +320,17 @@ mod tests {
 
         assert!(request_recheck(&mut updates, &mut queued));
         assert!(!finish_check(&mut updates, &mut queued, done()));
+    }
+
+    #[test]
+    fn only_a_changed_flatpak_choice_asks_for_a_check() {
+        let (tx, rx) = async_channel::unbounded();
+        let mut settings = Settings::default();
+        notice_flatpak(true, &settings, &tx);
+        assert!(rx.is_empty());
+        settings.flatpak = false;
+        notice_flatpak(true, &settings, &tx);
+        assert_eq!(rx.try_recv().unwrap(), Event::FlatpakChanged);
     }
 
     #[gpui::test]

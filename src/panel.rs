@@ -1,3 +1,4 @@
+mod flatpak;
 mod repos;
 
 use std::{sync::Arc, time::Duration};
@@ -155,6 +156,7 @@ pub struct Panel {
     /// Owned by the panel, so closing it gives up any root authorization.
     backend: Arc<dyn Backend>,
     repos: repos::Repos,
+    flatpak: flatpak::Section,
     focus: FocusHandle,
     scroll: UniformListScrollHandle,
 }
@@ -190,6 +192,7 @@ impl Panel {
             hovered: false,
             backend: Arc::new(repo::System::default()),
             repos: Default::default(),
+            flatpak: Default::default(),
             focus,
             scroll: UniformListScrollHandle::new(),
         }
@@ -204,7 +207,7 @@ impl Panel {
         if self.expanded() && self.settings_open {
             size(
                 px(WIDTH),
-                px(HEADER + 2. + SETTING * SETTING_ROWS + self.repos.height()),
+                px(HEADER + 2. + SETTING * SETTING_ROWS + self.sections_height()),
             )
         } else {
             panel_size(&self.updates, self.expanded())
@@ -243,6 +246,7 @@ impl Panel {
             // Picks up hand edits, including for a panel that is never reopened.
             let _ = self.events.try_send(Event::ReloadSettings);
             self.load_repos(window, cx);
+            self.load_remotes(window, cx);
         }
         self.resize(window, cx);
     }
@@ -328,6 +332,9 @@ impl Panel {
             {
                 let back = event.keystroke.key == "left";
                 self.step_theme(if back { THEMES.len() - 1 } else { 1 }, cx)
+            }
+            "f" if self.settings_open && !control && !event.is_held => {
+                self.toggle_remotes(window, cx)
             }
             "e" if self.settings_open && !control && !event.is_held => {
                 self.toggle_repos(Kind::External, window, cx)
@@ -668,6 +675,7 @@ impl Render for Panel {
                     .child(self.settings_view(cx))
                     .child(self.repos_view(Kind::Copr, cx))
                     .child(self.repos_view(Kind::External, cx))
+                    .child(self.flatpak_view(cx))
             })
             .when(self.expanded() && !self.settings_open, |panel| {
                 panel
@@ -765,7 +773,11 @@ impl gpui::UniformListDecoration for ScrollIndicator {
 }
 
 fn package_row(index: usize, pkg: &Package, palette: Palette) -> impl IntoElement + use<> {
-    let detail = format!("{}.{}\n{}\n{}", pkg.name, pkg.arch, pkg.version, pkg.repo);
+    let id = match &pkg.app_id {
+        Some(id) => format!("{}\n{id}", pkg.name),
+        None => format!("{}.{}", pkg.name, pkg.arch),
+    };
+    let detail = format!("{id}\n{}\n{}", pkg.version, pkg.repo);
     div()
         .id(index)
         .w_full()
@@ -961,7 +973,7 @@ mod tests {
     }
 
     fn settings_size() -> Size<Pixels> {
-        size(px(WIDTH), px(366.))
+        size(px(WIDTH), px(398.))
     }
 
     #[cfg(debug_assertions)]

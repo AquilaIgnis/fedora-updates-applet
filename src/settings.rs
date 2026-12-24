@@ -83,6 +83,8 @@ pub struct Settings {
     /// `None` follows the desktop's color scheme preference.
     pub theme: Option<Theme>,
     pub check_interval: Duration,
+    /// Also look for Flatpak updates. On until turned off.
+    pub flatpak: bool,
     pub light: Colors,
     pub dark: Colors,
 }
@@ -92,6 +94,7 @@ impl Default for Settings {
         Self {
             theme: None,
             check_interval: DEFAULT_INTERVAL,
+            flatpak: true,
             light: Colors::default(),
             dark: Colors::default(),
         }
@@ -154,6 +157,13 @@ impl Settings {
                     return Err("check_interval was limited to between 5m and 168h".into());
                 }
             }
+            "flatpak" => {
+                self.flatpak = match value {
+                    "on" => true,
+                    "off" => false,
+                    _ => return Err("flatpak must be on or off".into()),
+                }
+            }
             _ => {
                 let color = key
                     .split_once('.')
@@ -178,6 +188,7 @@ impl Settings {
 pub enum Change {
     Theme(Option<Theme>),
     CheckInterval(Duration),
+    Flatpak(bool),
 }
 
 impl Change {
@@ -185,6 +196,7 @@ impl Change {
         match self {
             Self::Theme(theme) => settings.theme = theme,
             Self::CheckInterval(interval) => settings.check_interval = interval,
+            Self::Flatpak(on) => settings.flatpak = on,
         }
     }
 
@@ -194,6 +206,7 @@ impl Change {
             Self::Theme(Some(Theme::Light)) => ("theme", "light".into()),
             Self::Theme(Some(Theme::Dark)) => ("theme", "dark".into()),
             Self::CheckInterval(interval) => ("check_interval", format_interval(interval)),
+            Self::Flatpak(on) => ("flatpak", if on { "on" } else { "off" }.into()),
         }
     }
 
@@ -316,6 +329,23 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(settings, expected);
+    }
+
+    #[test]
+    fn flatpak_checks_are_on_until_turned_off() {
+        assert!(Settings::default().flatpak);
+        assert!(!read("flatpak=off").0.flatpak);
+        assert!(read("flatpak=off\nflatpak=on").0.flatpak);
+        let (settings, problems) = read("flatpak=yes");
+        assert!(settings.flatpak, "A bad value keeps the default");
+        assert_eq!(problems.len(), 1);
+
+        let path = env::temp_dir().join(format!("applet-flatpak-{}", std::process::id()));
+        for on in [true, false] {
+            Change::Flatpak(on).save(&path).unwrap();
+            assert_eq!(Settings::load(&path).unwrap().flatpak, on);
+        }
+        fs::remove_file(path).unwrap();
     }
 
     #[test]

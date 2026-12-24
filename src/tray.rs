@@ -49,7 +49,12 @@ impl Tray for Indicator {
             lines.push("Previous results".to_owned());
         }
         for pkg in packages.iter().take(PREVIEW_LIMIT) {
-            lines.push(format!("{}.{}  {}", pkg.name, pkg.arch, pkg.version));
+            // Flatpak names are display names, which an architecture would only clutter.
+            let name = match pkg.app_id {
+                Some(_) => pkg.name.replace(['<', '>', '&'], " "),
+                None => format!("{}.{}", pkg.name, pkg.arch),
+            };
+            lines.push(format!("{name}  {}", pkg.version));
         }
         if packages.len() > PREVIEW_LIMIT {
             lines.push(format!("… and {} more", packages.len() - PREVIEW_LIMIT));
