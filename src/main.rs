@@ -5,6 +5,7 @@ mod external;
 mod flatpak;
 mod helper;
 mod icons;
+mod install;
 mod panel;
 mod repo;
 mod session;
@@ -39,6 +40,7 @@ enum Event {
     FlatpakChanged,
     /// Moves the UI into a normal window, or back to the small panel.
     FullWindow(bool),
+    Install(install::Event),
     Quit,
 }
 
@@ -104,6 +106,14 @@ fn request_recheck(updates: &mut Updates, queued: &mut bool) -> bool {
 fn finish_check(updates: &mut Updates, queued: &mut bool, report: dnf::Report) -> bool {
     updates.finish(report);
     std::mem::take(queued) && updates.begin()
+}
+
+/// Records how an installation is going and says whether to check again now it is over.
+fn follow_install(updates: &mut Updates, queued: &mut bool, event: &install::Event) -> bool {
+    let was_installing = updates.installing();
+    updates.apply_install(event);
+    let ran = !matches!(event, install::Event::Refused(_));
+    was_installing && !updates.installing() && ran && request_recheck(updates, queued)
 }
 
 /// Picks up hand edits. Keeps the current settings if the file cannot be read.
@@ -217,6 +227,11 @@ async fn run(window_only: bool, cx: &mut AsyncApp) {
                 continue;
             }
             Event::Check { refresh } => {
+                // DNF is busy, and a check follows the installation anyway.
+                if updates.installing() {
+                    continue;
+                }
+                updates.install.clear();
                 if !updates.begin() {
                     continue;
                 }
@@ -241,7 +256,12 @@ async fn run(window_only: bool, cx: &mut AsyncApp) {
                 if !settings.flatpak {
                     updates.remove_flatpaks();
                 }
-                if request_recheck(&mut updates, &mut recheck_queued) {
+                if !updates.installing() && request_recheck(&mut updates, &mut recheck_queued) {
+                    start_check(false, settings.flatpak, events.clone(), cx);
+                }
+            }
+            Event::Install(event) => {
+                if follow_install(&mut updates, &mut recheck_queued, &event) {
                     start_check(false, settings.flatpak, events.clone(), cx);
                 }
             }
@@ -341,6 +361,36 @@ mod tests {
 
         assert!(request_recheck(&mut updates, &mut queued));
         assert!(!finish_check(&mut updates, &mut queued, done()));
+    }
+
+    #[test]
+    fn a_finished_installation_is_followed_by_one_check() {
+        use install::{Event, Source};
+        let mut updates = Updates::default();
+        updates.finish(dnf::Report::Complete(Vec::new()));
+        let mut queued = false;
+        let mut follow =
+            |updates: &mut Updates, event| follow_install(updates, &mut queued, &event);
+        let started = Event::Started {
+            system: true,
+            flatpak: true,
+        };
+        assert!(!follow(&mut updates, started.clone()));
+        assert!(!follow(
+            &mut updates,
+            Event::Finished(Source::Flatpak, Ok(()))
+        ));
+        // A failed installation may still have changed something.
+        assert!(follow(
+            &mut updates,
+            Event::Finished(Source::System, Err("broken".into()))
+        ));
+        assert!(updates.checking());
+
+        updates.finish(dnf::Report::Complete(Vec::new()));
+        assert!(!follow(&mut updates, started));
+        assert!(!follow(&mut updates, Event::Refused("no".into())));
+        assert!(!updates.installing() && !updates.checking());
     }
 
     #[test]

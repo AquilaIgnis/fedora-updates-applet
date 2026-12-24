@@ -1,7 +1,8 @@
 //! The part of the applet that runs as root, started through pkexec.
 //!
-//! It trusts nothing on its input: three verbs, and only for COPR or other third-party
-//! repositories that are already installed. It can never add a repository.
+//! It trusts nothing on its input: an upgrade that takes no arguments, and three verbs only
+//! for COPR or other third-party repositories that are already installed. It can never add
+//! a repository or install a package of the applet's choosing.
 
 use std::{
     fs,
@@ -13,6 +14,7 @@ use std::{
 use crate::{
     copr,
     external::{self, header, is_off, setting},
+    install,
     repo::{self, Verb},
 };
 
@@ -34,7 +36,15 @@ pub fn run() -> ExitCode {
     };
     let dnf = |args: &[&str]| repo::run(repo::dnf_command(args));
     let (input, output) = (io::stdin().lock(), io::stdout());
-    match serve(input, output, &paths, dnf, external::rpm_owner) {
+    let served = serve(
+        input,
+        output,
+        &paths,
+        dnf,
+        external::rpm_owner,
+        install::transaction,
+    );
+    match served {
         Ok(()) => ExitCode::SUCCESS,
         Err(_) => ExitCode::FAILURE,
     }
@@ -47,14 +57,23 @@ fn serve(
     paths: &Paths,
     mut dnf: impl FnMut(&[&str]) -> Result<String, String>,
     mut owner: impl FnMut(&Path) -> Result<Option<String>, String>,
+    mut upgrade: impl FnMut(&mut dyn FnMut(&str)) -> Result<(), String>,
 ) -> io::Result<()> {
     writeln!(output, "ready")?;
     output.flush()?;
     for line in input.lines() {
         let line = line?;
-        let result = match line.strip_prefix("external ") {
-            Some(request) => handle_external(request, paths, &mut dnf, &mut owner),
-            None => handle(&line, &paths.directories[0], &mut dnf),
+        let result = if line == repo::UPGRADE {
+            // A closed pipe must not stop the wait. The transaction carries on regardless.
+            upgrade(&mut |progress| {
+                let progress = progress.replace(['\r', '\n'], " ");
+                let _ = writeln!(output, "progress {progress}").and_then(|()| output.flush());
+            })
+        } else {
+            match line.strip_prefix("external ") {
+                Some(request) => handle_external(request, paths, &mut dnf, &mut owner),
+                None => handle(&line, &paths.directories[0], &mut dnf),
+            }
         };
         match result {
             Ok(()) => writeln!(output, "ok")?,
@@ -355,6 +374,7 @@ enabled=0
                 Ok(String::new())
             },
             |_| panic!("COPR requests do not ask RPM"),
+            |_| panic!("Nothing asked for an upgrade"),
         )
         .unwrap();
         assert_eq!(calls, [format!("copr remove {SPEC}")]);
@@ -386,6 +406,7 @@ enabled=0
             &paths,
             |args| tree.dnf(args),
             Tree::owner,
+            |_| panic!("Nothing asked for an upgrade"),
         )
         .unwrap();
         let replies: Vec<_> = std::str::from_utf8(&output)
@@ -404,6 +425,36 @@ enabled=0
             assert!(tree.root.join(format!("usr/{kept}.repo")).exists());
         }
         assert!(!tree.overrides().exists());
+    }
+
+    #[test]
+    fn only_the_bare_upgrade_request_upgrades() {
+        let paths = Paths {
+            directories: vec![std::env::temp_dir().join("applet-none")],
+            overrides: PathBuf::new(),
+        };
+        let mut output = Vec::new();
+        let mut runs = 0;
+        serve(
+            &b"upgrade --allowerasing\nupgrade evil\n upgrade\nupgrade\n"[..],
+            &mut output,
+            &paths,
+            |args| panic!("{args:?}"),
+            |_| panic!("No RPM query"),
+            |progress| {
+                runs += 1;
+                progress("one\nok");
+                Err("broken".into())
+            },
+        )
+        .unwrap();
+        assert_eq!(runs, 1);
+        let output = String::from_utf8(output).unwrap();
+        // Output of DNF can never pass for a reply.
+        assert!(
+            output.ends_with("progress one ok\nerror broken\n"),
+            "{output}"
+        );
     }
 
     #[test]

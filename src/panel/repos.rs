@@ -204,7 +204,7 @@ impl Panel {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.repos.busy.is_some() {
+        if self.repos.busy.is_some() || self.updates.installing() {
             return;
         }
         self.repos.busy = Some(kind);
@@ -355,7 +355,7 @@ impl Panel {
         let labels = labels(kind);
         let repo = self.repos.section(kind).list.as_ref()?.get(index)?.clone();
         let palette = self.palette();
-        let busy = self.repos.busy.is_some();
+        let busy = self.repos.busy.is_some() || self.updates.installing();
         let confirming = self
             .repos
             .confirm
@@ -519,6 +519,8 @@ pub(super) mod tests {
         pub refusal: Option<String>,
         pub remotes: Vec<Remote>,
         pub remote_listings: Mutex<usize>,
+        /// What an installation asked for. `refusal` also refuses authorization.
+        pub installs: Mutex<Vec<&'static str>>,
     }
 
     impl Backend for Fake {
@@ -543,6 +545,21 @@ pub(super) mod tests {
         fn remotes(&self) -> Result<Vec<Remote>, String> {
             *self.remote_listings.lock().unwrap() += 1;
             Ok(self.remotes.clone())
+        }
+
+        fn authorize(&self) -> Result<(), String> {
+            self.installs.lock().unwrap().push("authorize");
+            self.refusal.clone().map_or(Ok(()), Err)
+        }
+
+        fn upgrade(&self, _: &mut dyn FnMut(&str)) -> Result<(), String> {
+            self.installs.lock().unwrap().push("upgrade");
+            Ok(())
+        }
+
+        fn update_flatpaks(&self, _: &mut dyn FnMut(&str)) -> Result<(), String> {
+            self.installs.lock().unwrap().push("flatpak");
+            Ok(())
         }
     }
 

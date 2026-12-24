@@ -80,7 +80,7 @@ impl Tray for Indicator {
             .into(),
             StandardItem {
                 label: "Refresh".into(),
-                enabled: !self.updates.checking(),
+                enabled: !self.updates.checking() && !self.updates.installing(),
                 activate: Box::new(|tray: &mut Self| tray.send(Event::Check { refresh: true })),
                 ..Default::default()
             }

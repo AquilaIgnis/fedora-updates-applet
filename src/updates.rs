@@ -1,6 +1,9 @@
 use std::sync::Arc;
 
-use crate::dnf::{Package, Report};
+use crate::{
+    dnf::{Package, Report},
+    install::{Event, Source, Step},
+};
 
 #[derive(Clone, Default)]
 pub enum Phase {
@@ -17,6 +20,8 @@ pub struct Updates {
     pub packages: Arc<[Package]>,
     pub last_checked: Option<String>,
     pub warning: Option<String>,
+    /// How the last installation went, one entry for each source it covers.
+    pub install: Vec<(Source, Step)>,
 }
 
 impl Updates {
@@ -30,6 +35,41 @@ impl Updates {
         }
         self.phase = Phase::Checking;
         true
+    }
+
+    pub fn installing(&self) -> bool {
+        self.install
+            .iter()
+            .any(|(_, step)| matches!(step, Step::Running(_)))
+    }
+
+    pub fn apply_install(&mut self, event: &Event) {
+        let mut set = |wanted: Source, next: Step| {
+            if let Some((_, step)) = self.install.iter_mut().find(|(s, _)| *s == wanted)
+                && matches!(step, Step::Running(_))
+            {
+                *step = next;
+            }
+        };
+        match event {
+            Event::Started { system, flatpak } => {
+                let line = match system {
+                    true => "Waiting for authorization…",
+                    false => "Starting…",
+                };
+                self.install = [(Source::System, system), (Source::Flatpak, flatpak)]
+                    .into_iter()
+                    .filter(|(_, wanted)| **wanted)
+                    .map(|(source, _)| (source, Step::Running(line.into())))
+                    .collect();
+            }
+            Event::Refused(reason) => {
+                self.install = vec![(Source::System, Step::Failed(reason.clone()))];
+            }
+            Event::Progress(source, line) => set(*source, Step::Running(line.clone())),
+            Event::Finished(source, Ok(())) => set(*source, Step::Done),
+            Event::Finished(source, Err(reason)) => set(*source, Step::Failed(reason.clone())),
+        }
     }
 
     pub fn finish(&mut self, result: Report) {
@@ -57,6 +97,9 @@ impl Updates {
     }
 
     pub fn summary(&self) -> String {
+        if self.installing() {
+            return "Installing updates…".into();
+        }
         match self.phase {
             Phase::Checking => "Checking for updates…".into(),
             Phase::Failed => "Update check failed".into(),
@@ -87,6 +130,27 @@ pub fn package(name: &str) -> Package {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_installation_runs_until_every_source_reports() {
+        let mut state = Updates::default();
+        state.finish(Report::Complete(vec![package("rpm")]));
+        state.apply_install(&Event::Started {
+            system: true,
+            flatpak: true,
+        });
+        assert_eq!(state.summary(), "Installing updates…");
+        state.apply_install(&Event::Progress(Source::System, "Downloading".into()));
+        assert_eq!(state.install[0].1, Step::Running("Downloading".into()));
+        state.apply_install(&Event::Finished(Source::System, Ok(())));
+        // A line arriving late does not restart a finished step.
+        state.apply_install(&Event::Progress(Source::System, "late".into()));
+        assert_eq!(state.install[0].1, Step::Done);
+        assert!(state.installing());
+        state.apply_install(&Event::Finished(Source::Flatpak, Err("x".into())));
+        assert!(!state.installing());
+        assert_eq!(state.summary(), "1 update available");
+    }
 
     #[test]
     fn flatpaks_can_be_dropped_without_touching_packages() {

@@ -1,4 +1,5 @@
 mod flatpak;
+mod install;
 mod repos;
 
 use std::{sync::Arc, time::Duration};
@@ -58,8 +59,9 @@ const WINDOW_MIN: (f32, f32) = (WIDTH, 480.);
 /// How close to the border a press resizes a window that draws its own frame.
 const RESIZE_MARGIN: f32 = 6.;
 /// The tallest the panel gets, showing either updates or settings.
-const MAX_HEIGHT: f32 = (HEADER + 2. + COLUMNS + ROW * VISIBLE_ROWS as f32 + WARNING + FOOTER)
-    .max(HEADER + 2. + SETTING * SETTING_ROWS + repos::MAX_HEIGHT);
+const MAX_HEIGHT: f32 =
+    (HEADER + 2. + COLUMNS + ROW * VISIBLE_ROWS as f32 + WARNING + 2. * install::INSTALL + FOOTER)
+        .max(HEADER + 2. + SETTING * SETTING_ROWS + repos::MAX_HEIGHT);
 
 fn panel_size(updates: &Updates, expanded: bool) -> Size<Pixels> {
     let mut height = HEADER + 2.;
@@ -71,6 +73,7 @@ fn panel_size(updates: &Updates, expanded: bool) -> Size<Pixels> {
         if updates.warning.is_some() {
             height += WARNING;
         }
+        height += install::INSTALL * updates.install.len() as f32;
     }
     size(px(WIDTH), px(height))
 }
@@ -417,7 +420,7 @@ impl Panel {
     }
 
     fn refresh(&self) {
-        if !self.updates.checking() {
+        if !self.updates.checking() && !self.updates.installing() {
             let _ = self.events.try_send(Event::Check { refresh: true });
         }
     }
@@ -450,6 +453,9 @@ impl Panel {
             }
             "i" if self.settings_open && !control && !event.is_held => self.step_interval(cx),
             "r" if control => self.refresh(),
+            "u" if control && self.expanded() && !self.settings_open && !event.is_held => {
+                self.install(window, cx)
+            }
             "down" | "up" | "pagedown" | "pageup"
                 if !self.settings_open && !self.updates.packages.is_empty() =>
             {
@@ -515,7 +521,7 @@ impl Panel {
                             .size(px(42.))
                             .rounded(px(12.))
                             .bg(rgb(color))
-                            .child(if self.updates.checking() {
+                            .child(if self.updates.checking() || self.updates.installing() {
                                 icons::spinner(24., 0xffffff)
                             } else {
                                 glyph(path, 24., 0xffffff)
@@ -722,6 +728,32 @@ impl Panel {
             Some(time) => format!("Last checked at {time}"),
             None => "DNF repositories".into(),
         };
+        let idle = !self.updates.checking() && !self.updates.installing();
+        let primary = |id, label: &'static str| {
+            install::button(id, label)
+                .bg(rgb(palette.button))
+                .text_color(rgb(palette.on_button))
+        };
+        let update = self.can_install().then(|| {
+            primary("update", "Update all")
+                .aria_keyshortcuts("Control+U")
+                .cursor_pointer()
+                .hover(|s| s.bg(rgb(palette.button_hover)))
+                .child(glyph(icons::DOWNLOAD, 16., palette.on_button))
+                .child("Update all")
+                .on_click(cx.listener(|this, _, window, cx| this.install(window, cx)))
+        });
+        let refresh = primary("refresh", "Refresh")
+            .aria_keyshortcuts("Control+R")
+            .when(!idle, |button| button.opacity(0.6))
+            .when(idle, |button| {
+                button
+                    .cursor_pointer()
+                    .hover(|s| s.bg(rgb(palette.button_hover)))
+                    .on_click(cx.listener(|this, _, _, _| this.refresh()))
+            })
+            .child(glyph(icons::REFRESH, 16., palette.on_button))
+            .child("Refresh");
         div()
             .flex()
             .flex_shrink_0()
@@ -738,36 +770,18 @@ impl Panel {
                     .gap(px(7.))
                     .text_color(rgb(palette.muted))
                     .text_size(px(12.))
-                    .child(glyph(icons::CLOCK, 15., palette.icon))
-                    .child(checked),
+                    .min_w_0()
+                    .child(glyph(icons::CLOCK, 15., palette.icon).flex_shrink_0())
+                    .child(div().truncate().child(checked)),
             )
+            // Refresh stays at the edge, so it never moves from under the pointer.
             .child(
                 div()
-                    .id("refresh")
-                    .debug_selector(|| "refresh".into())
-                    .role(Role::Button)
-                    .aria_label("Refresh")
-                    .aria_keyshortcuts("Control+R")
                     .flex()
-                    .items_center()
-                    .justify_center()
-                    .gap(px(7.))
-                    .h(px(32.))
-                    .px(px(13.))
-                    .rounded(px(8.))
-                    .bg(rgb(palette.button))
-                    .text_color(rgb(palette.on_button))
-                    .text_size(px(13.))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .when(self.updates.checking(), |button| button.opacity(0.6))
-                    .when(!self.updates.checking(), |button| {
-                        button
-                            .cursor_pointer()
-                            .hover(|s| s.bg(rgb(palette.button_hover)))
-                            .on_click(cx.listener(|this, _, _, _| this.refresh()))
-                    })
-                    .child(glyph(icons::REFRESH, 16., palette.on_button))
-                    .child("Refresh"),
+                    .flex_shrink_0()
+                    .gap(px(8.))
+                    .children(update)
+                    .child(refresh),
             )
     }
 }
@@ -898,6 +912,7 @@ impl Render for Panel {
                     .when(full && self.updates.packages.is_empty(), |panel| {
                         panel.child(div().flex_1())
                     })
+                    .child(self.install_view(palette))
                     .child(self.footer(cx))
             })
     }

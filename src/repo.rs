@@ -9,6 +9,7 @@ use std::{
 use crate::{
     copr, external,
     flatpak::{self, Remote},
+    install,
     session::{Failure, Session},
 };
 
@@ -87,6 +88,11 @@ pub trait Backend: Send + Sync {
     fn apply(&self, kind: Kind, verb: Verb, id: &str) -> Result<(), String>;
     /// The Flatpak remotes, which are only shown.
     fn remotes(&self) -> Result<Vec<Remote>, String>;
+    /// Asks polkit for root access, if not yet held.
+    fn authorize(&self) -> Result<(), String>;
+    /// Upgrades every package, reporting output as it goes.
+    fn upgrade(&self, progress: &mut dyn FnMut(&str)) -> Result<(), String>;
+    fn update_flatpaks(&self, progress: &mut dyn FnMut(&str)) -> Result<(), String>;
 }
 
 /// The real system. Dropping it ends the root helper, and with it the authorization.
@@ -125,7 +131,35 @@ impl Backend for System {
     fn remotes(&self) -> Result<Vec<Remote>, String> {
         flatpak::remotes()
     }
+
+    fn authorize(&self) -> Result<(), String> {
+        let mut slot = self.session.lock().unwrap_or_else(PoisonError::into_inner);
+        if slot.is_none() {
+            *slot = Some(Session::start(Session::pkexec()?)?);
+        }
+        Ok(())
+    }
+
+    fn upgrade(&self, progress: &mut dyn FnMut(&str)) -> Result<(), String> {
+        let mut slot = self.session.lock().unwrap_or_else(PoisonError::into_inner);
+        let session = slot.as_mut().ok_or("Not authorized.")?;
+        match session.request_with(UPGRADE, progress) {
+            Ok(()) => Ok(()),
+            Err(Failure::Refused(reason)) => Err(reason),
+            Err(Failure::Lost) => {
+                *slot = None;
+                Err("Lost contact with the helper. The update may still be running.".into())
+            }
+        }
+    }
+
+    fn update_flatpaks(&self, progress: &mut dyn FnMut(&str)) -> Result<(), String> {
+        install::update_flatpaks(progress)
+    }
 }
+
+/// The request that takes no argument, so nothing of the applet's choosing reaches DNF.
+pub const UPGRADE: &str = "upgrade";
 
 /// The helper's side of this is in `helper::handle`.
 fn request_line(kind: Kind, verb: Verb, id: &str) -> String {

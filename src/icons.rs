@@ -19,6 +19,9 @@ pub const CLOCK: &str = "M21 12a9 9 0 1 1-18 0 9 9 0 1 1 18 0M12 7v5l3 2";
 pub const BOX: &str = "M12 2 3 7v10l9 5 9-5V7zM3 7l9 5 9-5M12 12v10M7.5 4.5l9 5";
 
 pub fn status(updates: &Updates) -> (&'static str, u32) {
+    if updates.installing() {
+        return (REFRESH, 0x265ad7);
+    }
     match updates.phase {
         Phase::Checking => (REFRESH, 0x536882),
         Phase::Partial => (DOWNLOAD, 0xb6540b),

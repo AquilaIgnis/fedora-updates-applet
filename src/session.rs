@@ -64,14 +64,33 @@ impl Session {
     }
 
     pub fn request(&mut self, line: &str) -> Result<(), Failure> {
+        self.request_with(line, &mut |_| {})
+    }
+
+    /// Passes on any `progress` lines sent before the reply.
+    pub fn request_with(
+        &mut self,
+        line: &str,
+        progress: &mut dyn FnMut(&str),
+    ) -> Result<(), Failure> {
         let input = self.input.as_mut().ok_or(Failure::Lost)?;
         writeln!(input, "{line}")
             .and_then(|()| input.flush())
             .map_err(|_| Failure::Lost)?;
         let mut reply = String::new();
-        self.output
-            .read_line(&mut reply)
-            .map_err(|_| Failure::Lost)?;
+        loop {
+            reply.clear();
+            self.output
+                .read_line(&mut reply)
+                .map_err(|_| Failure::Lost)?;
+            match reply
+                .strip_suffix('\n')
+                .and_then(|reply| reply.strip_prefix("progress "))
+            {
+                Some(line) => progress(line),
+                None => break,
+            }
+        }
         match reply.strip_suffix('\n') {
             Some("ok") => Ok(()),
             Some(reply) => match reply.strip_prefix("error ") {
@@ -152,6 +171,16 @@ mod tests {
         assert!(failure("exit 126").contains("cancelled"));
         assert!(failure("exit 127").contains("Not authorized"));
         assert!(failure("echo nonsense").contains("Could not start"));
+    }
+
+    #[test]
+    fn progress_lines_come_before_the_reply() {
+        let script = "echo ready; read a; echo 'progress one'; echo 'progress two'; echo ok";
+        let mut session = Session::start(shell(script)).unwrap();
+        let mut lines = Vec::new();
+        let result = session.request_with("go", &mut |line| lines.push(line.to_owned()));
+        assert_eq!(result, Ok(()));
+        assert_eq!(lines, ["one", "two"]);
     }
 
     #[test]
