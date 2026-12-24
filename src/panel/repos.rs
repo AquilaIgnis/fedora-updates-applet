@@ -2,7 +2,7 @@
 
 use gpui::{Context, FontWeight, UniformListScrollHandle, Window, div, prelude::*, px, rgb};
 
-use super::{COLUMNS, Panel, ROW, ScrollIndicator, Tip, WARNING};
+use super::{COLUMNS, Panel, RADIUS, ROW, ScrollIndicator, Tip, WARNING};
 use crate::{
     Event,
     copr::{Repo, Verb},
@@ -21,6 +21,8 @@ pub(super) struct Repos {
     pub busy: bool,
     /// The repository whose deletion awaits confirmation.
     pub confirm: Option<String>,
+    /// Remembered for as long as the panel is open.
+    collapsed: bool,
     scroll: UniformListScrollHandle,
 }
 
@@ -28,6 +30,7 @@ impl Repos {
     pub fn height(&self) -> f32 {
         let rows = self.list.as_ref().map_or(0, Vec::len).clamp(1, VISIBLE);
         let error = if self.error.is_some() { WARNING } else { 0. };
+        let rows = if self.collapsed { 0 } else { rows };
         COLUMNS + error + ROW * rows as f32
     }
 
@@ -53,6 +56,12 @@ impl Panel {
             });
         })
         .detach();
+    }
+
+    pub(super) fn toggle_repos(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.repos.collapsed = !self.repos.collapsed;
+        self.repos.confirm = None;
+        self.resize(window, cx);
     }
 
     /// Runs one change at a time, off the UI thread because it may wait for a password.
@@ -97,12 +106,30 @@ impl Panel {
             (None, Some(_)) => "Unavailable",
             (None, None) => "Loading…",
         };
+        let open = !self.repos.collapsed;
+        let title = match &self.repos.list {
+            Some(list) => format!("COPR repositories ({})", list.len()),
+            None => "COPR repositories".into(),
+        };
+        let chevron = if open {
+            icons::CHEVRON_DOWN
+        } else {
+            icons::CHEVRON_RIGHT
+        };
+        // The header is the bottom of the panel when nothing is shown below it.
+        let last = !open && self.repos.error.is_none();
         div()
             .flex()
             .flex_col()
             .flex_shrink_0()
             .child(
                 div()
+                    .id("copr-header")
+                    .debug_selector(|| "copr-header".into())
+                    .role(Role::Button)
+                    .aria_label("COPR repositories")
+                    .aria_expanded(open)
+                    .aria_keyshortcuts("C")
                     .flex()
                     .flex_shrink_0()
                     .items_center()
@@ -110,17 +137,29 @@ impl Panel {
                     .px(px(18.))
                     .h(px(COLUMNS))
                     .bg(rgb(palette.column_header))
+                    .when(last, |header| header.rounded_b(px(RADIUS - 1.)))
                     .text_size(px(12.))
                     .text_color(rgb(palette.muted))
                     .font_weight(FontWeight::SEMIBOLD)
-                    .child("COPR repositories")
-                    .when(self.repos.busy, |header| header.child("Working…")),
+                    .cursor_pointer()
+                    .hover(|header| header.text_color(rgb(palette.ink)))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(6.))
+                            .child(glyph(chevron, 14., palette.muted))
+                            .child(title),
+                    )
+                    .when(self.repos.busy, |header| header.child("Working…"))
+                    .on_click(cx.listener(|this, _, window, cx| this.toggle_repos(window, cx))),
             )
             .when_some(self.repos.error.clone(), |section, error| {
                 section.child(
                     div()
                         .id("repo-error")
                         .debug_selector(|| "repo-error".into())
+                        .when(!open, |banner| banner.rounded_b(px(RADIUS - 1.)))
                         .h(px(WARNING))
                         .flex_shrink_0()
                         .overflow_y_scroll()
@@ -133,7 +172,7 @@ impl Panel {
                         .child(error),
                 )
             })
-            .when(count == 0, |section| {
+            .when(open && count == 0, |section| {
                 section.child(
                     div()
                         .flex()
@@ -145,7 +184,7 @@ impl Panel {
                         .child(empty),
                 )
             })
-            .when(count > 0, |section| {
+            .when(open && count > 0, |section| {
                 section.child(
                     gpui::uniform_list(
                         "copr",
@@ -457,6 +496,63 @@ pub(super) mod tests {
         click(&mut cx, "settings");
         click(&mut cx, "settings");
         assert!(cx.debug_bounds("repo-error").is_none());
+    }
+
+    #[cfg(debug_assertions)]
+    #[gpui::test]
+    fn the_header_collapses_the_list_and_remembers_it(cx: &mut TestAppContext) {
+        let backend = fake(2, None);
+        let (handle, mut cx, rx) = open(cx, true, backend.clone());
+        let (expanded, collapsed) = (size(px(440.), px(276.)), size(px(440.), px(168.)));
+        click(&mut cx, "settings");
+        assert_eq!(height(&mut cx, handle), expanded);
+
+        // Collapsing also drops a pending delete question.
+        click(&mut cx, "repo-delete-0");
+        click(&mut cx, "copr-header");
+        assert_eq!(height(&mut cx, handle), collapsed);
+        assert!(cx.debug_bounds("repo-toggle-0").is_none());
+
+        click(&mut cx, "settings");
+        click(&mut cx, "settings");
+        assert_eq!(height(&mut cx, handle), collapsed);
+
+        click(&mut cx, "copr-header");
+        assert_eq!(height(&mut cx, handle), expanded);
+        assert!(cx.debug_bounds("repo-confirm-0").is_none());
+        assert!(cx.debug_bounds("repo-delete-0").is_some());
+        assert!(backend.calls.lock().unwrap().is_empty());
+        assert!(rx.is_empty());
+    }
+
+    #[gpui::test]
+    fn c_collapses_the_list_only_in_settings(cx: &mut TestAppContext) {
+        let (handle, mut cx, _rx) = open(cx, true, fake(2, None));
+        cx.simulate_keystrokes("c ctrl-,");
+        cx.run_until_parked();
+        assert_eq!(height(&mut cx, handle), size(px(440.), px(276.)));
+        cx.simulate_keystrokes("c");
+        cx.run_until_parked();
+        assert_eq!(height(&mut cx, handle), size(px(440.), px(168.)));
+        cx.simulate_keystrokes("c");
+        cx.run_until_parked();
+        assert_eq!(height(&mut cx, handle), size(px(440.), px(276.)));
+    }
+
+    #[gpui::test]
+    fn a_failure_stays_visible_when_the_list_is_collapsed(cx: &mut TestAppContext) {
+        let (handle, mut cx, _rx) = open(cx, true, fake(2, Some("Refused.")));
+        cx.simulate_keystrokes("ctrl-,");
+        cx.run_until_parked();
+        handle
+            .update(&mut cx, |panel, window, cx| {
+                panel.change_repo(Verb::Disable, id(0), window, cx);
+                panel.toggle_repos(window, cx);
+            })
+            .unwrap();
+        cx.run_until_parked();
+        // The header and the error banner, with no rows.
+        assert_eq!(height(&mut cx, handle), size(px(440.), px(226.)));
     }
 
     #[gpui::test]

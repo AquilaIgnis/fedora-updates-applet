@@ -280,6 +280,9 @@ impl Panel {
                 let back = event.keystroke.key == "left";
                 self.step_theme(if back { THEMES.len() - 1 } else { 1 }, cx)
             }
+            "c" if self.settings_open && !control && !event.is_held => {
+                self.toggle_repos(window, cx)
+            }
             "r" if control => self.refresh(),
             "down" | "up" | "pagedown" | "pageup"
                 if !self.settings_open && !self.updates.packages.is_empty() =>
