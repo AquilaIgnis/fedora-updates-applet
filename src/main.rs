@@ -6,6 +6,7 @@ mod flatpak;
 mod helper;
 mod icons;
 mod install;
+mod instance;
 mod panel;
 mod repo;
 mod session;
@@ -14,9 +15,9 @@ mod theme;
 mod tray;
 mod updates;
 
-use std::{env, path::Path, process::ExitCode, time::Duration};
+use std::{env, ffi::OsString, path::Path, process::ExitCode, time::Duration};
 
-use async_channel::Sender;
+use async_channel::{Receiver, Sender};
 use gpui::{AppContext, AsyncApp, QuitMode, Task, WindowHandle};
 use ksni::TrayMethods;
 
@@ -27,8 +28,11 @@ use updates::Updates;
 
 #[derive(Debug, PartialEq)]
 enum Event {
+    /// The user asked for the panel, from the tray or by launching the applet again.
     Show,
-    TrayLost,
+    /// Show the standalone panel if there is still no tray.
+    NoTray,
+    TrayOnline(bool),
     Check {
         refresh: bool,
     },
@@ -44,23 +48,49 @@ enum Event {
     Quit,
 }
 
+/// How long a launch by hand waits for a tray before showing a window instead. Bars started
+/// at login alongside the applet need a moment.
+const TRAY_WAIT: Duration = Duration::from_secs(10);
+
+const USAGE: &str = "Usage: updateApplet [--daemon | --window]";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Mode {
+    /// In the tray, or a window if no tray appears.
+    Tray,
+    /// Only the tray, however long it takes. Never opens a window on its own.
+    Daemon,
+    Window,
+    Help,
+}
+
+fn parse(mut args: impl Iterator<Item = OsString>) -> Option<Mode> {
+    let mode = match args.next() {
+        None => Mode::Tray,
+        Some(arg) if arg == "--daemon" => Mode::Daemon,
+        Some(arg) if arg == "--window" => Mode::Window,
+        Some(arg) if arg == "-h" || arg == "--help" => Mode::Help,
+        Some(_) => return None,
+    };
+    args.next().is_none().then_some(mode)
+}
+
 fn main() -> ExitCode {
     let mut args = env::args_os().skip(1).peekable();
     // Started by pkexec as root, with no display of its own.
     if args.peek().is_some_and(|arg| arg == helper::ARGUMENT) {
         return helper::run();
     }
-    let window_only = match (args.next().as_deref(), args.next()) {
-        (None, None) => false,
-        (Some(arg), None) if arg == "--window" => true,
-        (Some(arg), None) if arg == "-h" || arg == "--help" => {
+    let mode = match parse(args) {
+        Some(Mode::Help) => {
             println!(
-                "Usage: updateApplet [--window]\n\nCheck Fedora packages at startup and then every check_interval (30m by default).\nUse --window to skip the tray and show the hover panel directly."
+                "{USAGE}\n\nCheck Fedora packages at startup and then every check_interval (30m by default).\nRunning it again opens the panel of the running applet.\n  --daemon  stay in the tray, waiting for it if needed (for a user service)\n  --window  skip the tray and show the hover panel directly"
             );
             return ExitCode::SUCCESS;
         }
-        _ => {
-            eprintln!("Usage: updateApplet [--window]");
+        Some(mode) => mode,
+        None => {
+            eprintln!("{USAGE}");
             return ExitCode::FAILURE;
         }
     };
@@ -71,11 +101,28 @@ fn main() -> ExitCode {
         eprintln!("Fedora Updates requires a Wayland or X11 session.");
         return ExitCode::FAILURE;
     }
+    let (events, inbox) = async_channel::unbounded();
+    // The standalone window stays independent, which keeps it usable for testing.
+    let _instance = match mode {
+        Mode::Window => None,
+        _ => match instance::claim(
+            zbus::blocking::connection::Builder::session,
+            events.clone(),
+            mode != Mode::Daemon,
+        ) {
+            Ok(Some(connection)) => Some(connection),
+            Ok(None) => return ExitCode::SUCCESS,
+            Err(error) => {
+                eprintln!("Could not check for a running applet ({error}).");
+                None
+            }
+        },
+    };
 
     gpui_platform::application()
         .with_quit_mode(QuitMode::Explicit)
         .run(move |cx| {
-            cx.spawn(async move |cx| run(window_only, cx).await)
+            cx.spawn(async move |cx| run(mode, events, inbox, cx).await)
                 .detach();
         });
     ExitCode::SUCCESS
@@ -155,8 +202,7 @@ impl Timer {
     }
 }
 
-async fn run(window_only: bool, cx: &mut AsyncApp) {
-    let (events, inbox) = async_channel::unbounded();
+async fn run(mode: Mode, events: Sender<Event>, inbox: Receiver<Event>, cx: &mut AsyncApp) {
     let mut updates = Updates::default();
     let mut recheck_queued = false;
     let settings_path = Settings::path();
@@ -167,30 +213,47 @@ async fn run(window_only: bool, cx: &mut AsyncApp) {
     }
     let mut settings = reload(settings_path.as_deref(), Settings::default());
     let mut window: Option<WindowHandle<Panel>> = None;
-    let mut tray = if window_only {
+    let mut tray = if mode == Mode::Window {
         None
     } else {
         let mut indicator = Indicator::new(events.clone());
         // Set before registering, so a hidden icon never flashes at startup.
         indicator.hide_when_idle = settings.hide_idle_icon;
         indicator
+            // The bar may not be up yet.
+            .assume_sni_available(true)
             .spawn()
             .await
-            .inspect_err(|err| eprintln!("Using the standalone window. Tray unavailable ({err})."))
+            .inspect_err(|err| eprintln!("Tray unavailable ({err})."))
             .ok()
     };
-
-    if tray.is_none() {
-        let _ = events.try_send(Event::TrayLost);
+    // Spawning reports an absent tray as an event, so this is true until told otherwise.
+    let mut tray_online = tray.is_some();
+    match (&tray, mode) {
+        // Fails, so that the service is restarted.
+        (None, Mode::Daemon) => std::process::exit(1),
+        (None, _) => {
+            let _ = events.try_send(Event::NoTray);
+        }
+        (Some(_), Mode::Daemon) => {}
+        (Some(_), _) => wait_for_tray(events.clone(), cx),
     }
     start_check(false, settings.flatpak, events.clone(), cx);
     let mut timer = Timer::start(settings.check_interval, events.clone(), cx);
 
     while let Ok(event) = inbox.recv().await {
         match event {
-            Event::Show | Event::TrayLost => {
-                if event == Event::TrayLost {
-                    tray = None;
+            Event::TrayOnline(online) => {
+                tray_online = online;
+                if online {
+                    // There is something to come back to, so closing a window is not quitting.
+                    cx.update(|cx| cx.set_quit_mode(QuitMode::Explicit));
+                }
+                continue;
+            }
+            Event::NoTray if tray_online => continue,
+            Event::Show | Event::NoTray => {
+                if event == Event::NoTray {
                     cx.update(|cx| cx.set_quit_mode(QuitMode::LastWindowClosed));
                 }
                 let flatpak = settings.flatpak;
@@ -211,7 +274,8 @@ async fn run(window_only: bool, cx: &mut AsyncApp) {
                     continue;
                 }
                 let opened = panel::open(
-                    tray.is_some(),
+                    // A panel that was asked for stays; a fallback one collapses.
+                    event == Event::Show,
                     events.clone(),
                     updates.clone(),
                     settings,
@@ -222,7 +286,7 @@ async fn run(window_only: bool, cx: &mut AsyncApp) {
                     Ok(handle) => window = Some(handle),
                     Err(error) => {
                         eprintln!("Could not open Fedora Updates ({error:#}).");
-                        if tray.is_none() {
+                        if event == Event::NoTray {
                             break;
                         }
                     }
@@ -309,7 +373,7 @@ async fn run(window_only: bool, cx: &mut AsyncApp) {
                     let switched = panel::switch(
                         old,
                         full,
-                        tray.is_some(),
+                        tray_online,
                         events.clone(),
                         updates.clone(),
                         settings,
@@ -340,10 +404,23 @@ async fn run(window_only: bool, cx: &mut AsyncApp) {
                 .await
                 .is_none()
         {
-            let _ = events.try_send(Event::TrayLost);
+            // The service only ends if the session bus does.
+            tray = None;
+            tray_online = false;
+            if mode != Mode::Daemon {
+                let _ = events.try_send(Event::NoTray);
+            }
         }
     }
     cx.update(|cx| cx.quit());
+}
+
+fn wait_for_tray(events: Sender<Event>, cx: &AsyncApp) {
+    cx.spawn(async move |cx| {
+        cx.background_executor().timer(TRAY_WAIT).await;
+        let _ = events.try_send(Event::NoTray);
+    })
+    .detach();
 }
 
 fn schedule_checks(interval: Duration, events: Sender<Event>, cx: &AsyncApp) -> Task<()> {
@@ -361,6 +438,32 @@ fn schedule_checks(interval: Duration, events: Sender<Event>, cx: &AsyncApp) -> 
 mod tests {
     use super::*;
     use gpui::TestAppContext;
+
+    #[test]
+    fn only_one_known_option_is_accepted() {
+        let parse = |args: &[&str]| parse(args.iter().map(OsString::from));
+        assert_eq!(parse(&[]), Some(Mode::Tray));
+        assert_eq!(parse(&["--daemon"]), Some(Mode::Daemon));
+        assert_eq!(parse(&["--window"]), Some(Mode::Window));
+        assert_eq!(parse(&["-h"]), Some(Mode::Help));
+        for bad in [&["--other"][..], &["--daemon", "--window"]] {
+            assert_eq!(parse(bad), None);
+        }
+    }
+
+    #[gpui::test]
+    fn the_tray_is_given_time_to_appear(cx: &mut TestAppContext) {
+        let (tx, rx) = async_channel::unbounded();
+        wait_for_tray(tx, &cx.update(|cx| cx.to_async()));
+        cx.run_until_parked();
+        cx.executor()
+            .advance_clock(TRAY_WAIT - Duration::from_secs(1));
+        cx.run_until_parked();
+        assert!(rx.is_empty());
+        cx.executor().advance_clock(Duration::from_secs(1));
+        cx.run_until_parked();
+        assert_eq!(rx.try_recv().unwrap(), Event::NoTray);
+    }
 
     #[test]
     fn a_repository_change_during_a_check_runs_another_one_afterwards() {

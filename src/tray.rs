@@ -108,9 +108,14 @@ impl Tray for Indicator {
         ]
     }
 
+    fn watcher_online(&self) {
+        self.send(Event::TrayOnline(true));
+    }
+
+    /// Stays registered, so the icon returns when the bar starts or restarts.
     fn watcher_offline(&self, _: ksni::OfflineReason) -> bool {
-        self.send(Event::TrayLost);
-        false
+        self.send(Event::TrayOnline(false));
+        true
     }
 }
 
@@ -222,6 +227,16 @@ mod tests {
         }
         tray.updates.finish(Report::Complete(vec![]));
         assert!(!shown(&tray));
+    }
+
+    #[test]
+    fn a_missing_tray_is_waited_for() {
+        let (tx, rx) = async_channel::unbounded();
+        let tray = Indicator::new(tx);
+        assert!(tray.watcher_offline(ksni::OfflineReason::No), "Gave up");
+        assert_eq!(rx.try_recv().unwrap(), Event::TrayOnline(false));
+        tray.watcher_online();
+        assert_eq!(rx.try_recv().unwrap(), Event::TrayOnline(true));
     }
 
     #[test]

@@ -1,0 +1,19 @@
+# Install with:
+#   cargo install --path .
+#   cp data/fedora-updates-applet.service ~/.config/systemd/user/
+#   systemctl --user enable --now fedora-updates-applet
+# The session must start graphical-session.target and give systemd its WAYLAND_DISPLAY
+# or DISPLAY, as uwsm, GNOME and KDE do.
+
+[Unit]
+Description=Fedora Updates applet
+PartOf=graphical-session.target
+After=graphical-session.target
+
+[Service]
+ExecStart=%h/.cargo/bin/fedora-updates-applet --daemon
+Restart=on-failure
+RestartSec=5s
+
+[Install]
+WantedBy=graphical-session.target
