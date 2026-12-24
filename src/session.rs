@@ -1,7 +1,10 @@
 //! The unprivileged end of the pipe to the root helper.
 
 use std::{
+    ffi::OsStr,
     io::{BufRead, BufReader, Write},
+    os::unix::ffi::OsStrExt,
+    path::PathBuf,
     process::{Child, ChildStdin, ChildStdout, Command, Stdio},
 };
 
@@ -24,7 +27,8 @@ impl Session {
     /// Runs this same program as root in helper mode.
     pub fn pkexec() -> Result<Command, String> {
         let program = std::env::current_exe()
-            .map_err(|error| format!("Could not locate the applet: {error}"))?;
+            .map_err(|error| format!("Could not locate the applet: {error}"))
+            .and_then(installed)?;
         let mut command = Command::new("/usr/bin/pkexec");
         command
             .arg("--disable-internal-agent")
@@ -87,6 +91,20 @@ impl Drop for Session {
     }
 }
 
+/// An update or rebuild replaces the file of a running applet, and Linux then reports its
+/// old path with " (deleted)" added. Use what is at that path now, as a restart would.
+fn installed(program: PathBuf) -> Result<PathBuf, String> {
+    if program.is_file() {
+        return Ok(program);
+    }
+    let bytes = program.as_os_str().as_bytes();
+    bytes
+        .strip_suffix(b" (deleted)")
+        .map(|path| PathBuf::from(OsStr::from_bytes(path)))
+        .filter(|path| path.is_file())
+        .ok_or_else(|| "The applet's program file is gone. Restart the applet.".into())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -110,6 +128,23 @@ mod tests {
         assert_eq!(args[0], "--disable-internal-agent");
         assert_eq!(args[1], std::env::current_exe().unwrap().as_os_str());
         assert_eq!(args[2], "--helper");
+    }
+
+    #[test]
+    fn a_replaced_program_is_found_at_its_old_path() {
+        let program = std::env::temp_dir().join(format!("applet-program-{}", std::process::id()));
+        let reported = PathBuf::from(format!("{} (deleted)", program.display()));
+        assert!(installed(reported.clone()).is_err(), "Nothing replaced it");
+
+        fs::write(&program, "").unwrap();
+        assert_eq!(installed(reported.clone()), Ok(program.clone()));
+        assert_eq!(installed(program.clone()), Ok(program.clone()));
+
+        // A file really named that way is left alone.
+        fs::write(&reported, "").unwrap();
+        assert_eq!(installed(reported.clone()), Ok(reported.clone()));
+        fs::remove_file(program).unwrap();
+        fs::remove_file(reported).unwrap();
     }
 
     #[test]
