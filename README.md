@@ -6,6 +6,7 @@ Why ? Because don't have to install the 200 dependencies the usual gnome or kdeð
 
 - Highly performant SIMD ,multi-threaded daemon .
 - GPU accelerated, [customizable](docs/styling.md) UI .
+- No dependencies , is a static binary.
 
 ## Look
 
