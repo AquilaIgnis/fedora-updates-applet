@@ -22,7 +22,7 @@ zbus = { version = "5", default-features = false, features = ["async-io", "block
 
 [dev-dependencies]
 # Reads fonts as GPUI does, to test what the panel is given.
-fontdb = "0.23"
+fontdb = "0.24"
 gpui = { version = "0.3", features = ["test-support"] }
 
 [profile.dev]
