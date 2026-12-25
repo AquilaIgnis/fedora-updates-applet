@@ -1,19 +1,20 @@
 # Commands
 
 ```
-fedora-updates-applet [--daemon | --window | --check | --install | --status | --quit]
+fedora-updates-applet [--daemon | --window | --check | --install | --status | --quit | --help | --version]
 ```
 
 It takes one option at a time.
 
 ## Starting the applet
 
-| Option     | What it does                                                                             |
-| ---------- | ---------------------------------------------------------------------------------------- |
-| (none)     | Starts in the tray, or in a window if no tray appears within 10 seconds                   |
-| `--daemon` | Stays in the tray, waiting for it as long as needed, and never opens a window on its own  |
-| `--window` | Skips the tray and shows the panel. It runs separately from an applet in the tray         |
-| `--help`   | Prints the options. `-h` works too                                                        |
+| Option      | What it does                                                                             |
+| ----------- | ---------------------------------------------------------------------------------------- |
+| (none)      | Starts in the tray, or in a window if no tray appears within 10 seconds                  |
+| `--daemon`  | Stays in the tray, waiting for it as long as needed, and never opens a window on its own |
+| `--window`  | Skips the tray and shows the panel. It runs separately from an applet in the tray        |
+| `--help`    | Prints the version and the options. `-h` works too                                       |
+| `--version` | Prints the version. `-v` works too                                                       |
 
 Only one applet runs in the tray. Starting it again without an option opens the panel of the running one.
 

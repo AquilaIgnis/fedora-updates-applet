@@ -1,6 +1,6 @@
 //! A workflow copied from another repository can point at files that did not come with it.
 
-use std::{fs, path::Path};
+use std::{fs, path::Path, process::Command};
 
 #[test]
 fn workflows_only_reference_files_that_exist() {
@@ -38,6 +38,26 @@ fn copr_is_sent_to_only_by_hand_or_on_a_version_tag() {
 #[test]
 fn a_tag_that_is_not_the_packages_version_is_refused() {
     assert!(COPR.contains(r#"$GITHUB_REF_TYPE == tag && $GITHUB_REF_NAME != "v$version""#));
+}
+
+/// Otherwise a -dev build could be published under the last release's version.
+#[test]
+fn a_crate_that_is_not_at_the_specs_version_is_refused() {
+    let read = COPR
+        .lines()
+        .map(str::trim)
+        .find(|line| line.starts_with("cargo_version=$("))
+        .expect("reads Cargo.toml");
+    let done = Command::new("bash")
+        .args(["-c", &format!("{read}\necho \"$cargo_version\"")])
+        .current_dir(env!("CARGO_MANIFEST_DIR"))
+        .output()
+        .unwrap();
+    assert_eq!(
+        String::from_utf8(done.stdout).unwrap().trim(),
+        env!("CARGO_PKG_VERSION")
+    );
+    assert!(COPR.contains(r#"if [[ $cargo_version != "$version" ]]; then"#));
 }
 
 /// The spec downloads the crates as it builds.

@@ -23,8 +23,8 @@ COMMANDS = {
     "dnf5, after": (DNF + ["--setopt=optional_metadata_types="] + QUERY,
                     {"LC_ALL": "C", "MALLOC_ARENA_MAX": "1"}),
     "flatpak, before": (REMOTE_LS + ["--columns=name,application,version,branch,arch,origin"], {}),
-    "flatpak, after: remote-ls": (REMOTE_LS + ["--columns=ref,origin"], {}),
-    "flatpak, after: list": (["flatpak", "list", "--columns=ref,name"], {}),
+    "flatpak, after: remote-ls": (REMOTE_LS + ["--columns=ref,origin,commit"], {}),
+    "flatpak, after: list": (["flatpak", "list", "--all", "--columns=ref,origin,name,options"], {}),
 }
 
 
@@ -70,7 +70,7 @@ def main():
            rows(results["flatpak, before"][2]))}
     new = set()
     for row in rows(results["flatpak, after: remote-ls"][2]):
-        ref, origin = row.split("\t")
+        ref, origin, _ = row.split("\t")
         _, app, arch, branch = ref.split("/")
         new.add((app, arch, branch, origin))
     print(f"flatpak lists the same {len(old)} updates: {old == new}")

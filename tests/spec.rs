@@ -27,10 +27,14 @@ fn section(name: &str) -> impl Iterator<Item = &'static str> {
 #[test]
 fn name_and_version_are_the_packages() {
     assert_eq!(tags("Name").collect::<Vec<_>>(), [NAME]);
-    assert_eq!(
-        tags("Version").collect::<Vec<_>>(),
-        [env!("CARGO_PKG_VERSION")]
-    );
+    // The spec is only used to build a tag. Between tags the crate is at a -dev version and
+    // the spec keeps the last release. The copr workflow refuses to build while they differ.
+    if !env!("CARGO_PKG_VERSION_PRE").starts_with("dev") {
+        assert_eq!(
+            tags("Version").collect::<Vec<_>>(),
+            [env!("CARGO_PKG_VERSION")]
+        );
+    }
 }
 
 #[test]

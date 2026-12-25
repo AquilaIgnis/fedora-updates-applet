@@ -40,8 +40,9 @@ fn command(args: &[&str]) -> Command {
 // Asking remote-ls for names or versions makes it load every AppStream catalog, close to
 // 500 MB, so it is only asked what has an update. Names come from what is installed and
 // versions from the catalogs.
-const PENDING: &[&str] = &["remote-ls", "--updates", "--columns=ref,origin"];
-const INSTALLED: &[&str] = &["list", "--columns=ref,name"];
+const PENDING: &[&str] = &["remote-ls", "--updates", "--columns=ref,origin,commit"];
+// Every ref, as a locale or debug extension can be listed as pending too.
+const INSTALLED: &[&str] = &["list", "--all", "--columns=ref,origin,name,options"];
 
 /// Returns standard output, or a message saying why there is none.
 fn output(result: std::io::Result<Output>) -> Result<String, String> {
@@ -74,17 +75,24 @@ fn collect(
         return Ok(Packages::default());
     }
     let rows = output(result)?;
-    let pending = parse_pending(&rows)?;
+    let mut pending = parse_pending(&rows)?;
     if pending.is_empty() {
         return Ok(Packages::default());
     }
-    // Without names the updates are still worth listing, by their IDs.
-    let installed = output(run(INSTALLED)).unwrap_or_else(|error| {
+    // Without this list every row is still worth offering, by its ID.
+    let listed = output(run(INSTALLED)).unwrap_or_else(|error| {
         eprintln!("Could not list the installed Flatpaks ({error}).");
         String::new()
     });
+    let installed = parse_installed(&listed);
+    pending.retain(|pending| outdated(pending, &installed));
+    let names = installed
+        .iter()
+        .filter(|installed| !installed.name.is_empty())
+        .map(|installed| (installed.short, installed.name))
+        .collect();
     let versions = versions(&pending, &installations());
-    Ok(describe(&pending, &parse_names(&installed), &versions))
+    Ok(describe(&pending, &names, &versions))
 }
 
 /// Where Flatpak keeps its installations, the system-wide ones first.
@@ -132,6 +140,8 @@ struct Pending<'a> {
     arch: &'a str,
     branch: &'a str,
     origin: &'a str,
+    /// What the remote offers, shortened.
+    commit: &'a str,
 }
 
 fn parse_pending(rows: &str) -> Result<Vec<Pending<'_>>, String> {
@@ -139,15 +149,19 @@ fn parse_pending(rows: &str) -> Result<Vec<Pending<'_>>, String> {
     rows.lines()
         .filter(|line| !line.is_empty())
         .map(|row| {
-            let (full, origin) = row.split_once('\t').ok_or_else(invalid)?;
+            let mut fields = row.split('\t');
+            let [Some(full), Some(origin), Some(commit), None] =
+                std::array::from_fn(|_| fields.next())
+            else {
+                return Err(invalid());
+            };
             let (kind, short) = full.split_once('/').ok_or_else(invalid)?;
             let mut parts = short.split('/');
             let [Some(id), Some(arch), Some(branch), None] = std::array::from_fn(|_| parts.next())
             else {
                 return Err(invalid());
             };
-            let known = matches!(kind, "app" | "runtime") && !origin.contains('\t');
-            if !known
+            if !matches!(kind, "app" | "runtime")
                 || [id, arch, branch, origin]
                     .iter()
                     .any(|part| part.is_empty())
@@ -161,17 +175,57 @@ fn parse_pending(rows: &str) -> Result<Vec<Pending<'_>>, String> {
                 arch,
                 branch,
                 origin,
+                commit,
             })
         })
         .collect()
 }
 
-/// The name of each installed ref.
-fn parse_names(rows: &str) -> HashMap<&str, &str> {
+/// An installed ref, as `flatpak list` reports it.
+struct Installed<'a> {
+    short: &'a str,
+    origin: &'a str,
+    name: &'a str,
+    /// What the remote calls the installed commit, where that differs: an image digest.
+    alt_id: Option<&'a str>,
+}
+
+fn parse_installed(rows: &str) -> Vec<Installed<'_>> {
     rows.lines()
-        .filter_map(|row| row.split_once('\t'))
-        .filter(|(_, name)| !name.is_empty())
+        .filter_map(|row| {
+            let mut fields = row.split('\t');
+            let short = fields.next().filter(|short| !short.is_empty())?;
+            let origin = fields.next()?;
+            let name = fields.next().unwrap_or_default();
+            let alt_id = fields
+                .next()
+                .unwrap_or_default()
+                .split(',')
+                .find_map(|option| option.strip_prefix("alt-id="))
+                .filter(|id| !id.is_empty());
+            Some(Installed {
+                short,
+                origin,
+                name,
+                alt_id,
+            })
+        })
         .collect()
+}
+
+/// Whether some installed copy of the ref lacks what its remote offers.
+///
+/// `remote-ls --updates` compares that with the installed commit. An OCI remote, such as
+/// Fedora's, offers image digests, which are installed as the alt-id, so it always lists
+/// everything installed from there, while `flatpak update` finds nothing to do.
+fn outdated(pending: &Pending, installed: &[Installed]) -> bool {
+    let mut copies = installed
+        .iter()
+        .filter(|copy| (copy.short, copy.origin) == (pending.short, pending.origin))
+        .peekable();
+    // A ref missing from the list is still worth offering.
+    copies.peek().is_none()
+        || copies.any(|copy| !copy.alt_id.is_some_and(|id| pending.commit.starts_with(id)))
 }
 
 /// The new version of each pending ref, where a catalog of its remote gives one.
@@ -296,13 +350,14 @@ mod tests {
     use crate::updates::package;
     use std::{os::unix::process::ExitStatusExt, path::Path, process::ExitStatus};
 
-    const ROWS: &str = "app/com.getpostman.Postman/x86_64/stable\tflathub\n\
-         runtime/org.fedoraproject.Platform.GL.default/x86_64/f45\tfedora\n\
-         runtime/org.example.Nameless/x86_64/stable\tflathub\n\
-         app/com.getpostman.Postman/x86_64/stable\tflathub\n";
-    const NAMES: &str = "com.getpostman.Postman/x86_64/stable\tPostman\n\
-         org.fedoraproject.Platform.GL.default/x86_64/f45\tMesa\n\
-         org.example.Nameless/x86_64/stable\t\n";
+    const ROWS: &str = "app/com.getpostman.Postman/x86_64/stable\tflathub\tbbbbbbbbbbbb\n\
+         runtime/org.fedoraproject.Platform.GL.default/x86_64/f45\tfedora\tcccccccccccc\n\
+         runtime/org.example.Nameless/x86_64/stable\tflathub\tdddddddddddd\n\
+         app/com.getpostman.Postman/x86_64/stable\tflathub\tbbbbbbbbbbbb\n";
+    const LISTED: &str = "com.getpostman.Postman/x86_64/stable\tflathub\tPostman\tsystem,current\n\
+         org.fedoraproject.Platform.GL.default/x86_64/f45\tfedora\tMesa\t\
+         system,alt-id=aaaaaaaaaaaa,runtime\n\
+         org.example.Nameless/x86_64/stable\tflathub\t\tuser,runtime\n";
 
     fn answered(code: i32, stdout: &str) -> io::Result<Output> {
         Ok(Output {
@@ -350,9 +405,12 @@ mod tests {
         for (args, expected) in [
             (
                 PENDING,
-                ["remote-ls", "--updates", "--columns=ref,origin"].as_slice(),
+                ["remote-ls", "--updates", "--columns=ref,origin,commit"].as_slice(),
             ),
-            (INSTALLED, &["list", "--columns=ref,name"]),
+            (
+                INSTALLED,
+                &["list", "--all", "--columns=ref,origin,name,options"],
+            ),
         ] {
             let command = command(args);
             let args: Vec<_> = command.get_args().collect();
@@ -364,7 +422,7 @@ mod tests {
     /// Either column would make `remote-ls` load every catalog, close to 500 MB.
     #[test]
     fn remote_ls_is_never_asked_for_what_needs_the_catalogs() {
-        assert_eq!(PENDING.last(), Some(&"--columns=ref,origin"));
+        assert_eq!(PENDING.last(), Some(&"--columns=ref,origin,commit"));
     }
 
     #[test]
@@ -377,7 +435,7 @@ mod tests {
             "12.42.2",
         );
         let mut asked = Vec::new();
-        let packages = collect(fake(&mut asked, ROWS, (0, NAMES)), || vec![root.clone()]).unwrap();
+        let packages = collect(fake(&mut asked, ROWS, (0, LISTED)), || vec![root.clone()]).unwrap();
         assert_eq!(asked, [PENDING.join(" "), INSTALLED.join(" ")]);
         let listed: Vec<_> = packages
             .iter()
@@ -411,7 +469,8 @@ mod tests {
             "1",
         );
         catalog(&user, "flathub", full, "12.42.2");
-        let pending = parse_pending("app/com.getpostman.Postman/x86_64/stable\tflathub\n").unwrap();
+        let pending =
+            parse_pending("app/com.getpostman.Postman/x86_64/stable\tflathub\t\n").unwrap();
         assert_eq!(
             versions(&pending, &[system.clone(), user.clone()]),
             [Some("12.42.2".into())]
@@ -441,7 +500,7 @@ mod tests {
     #[test]
     fn nothing_else_is_read_when_nothing_has_an_update() {
         let mut asked = Vec::new();
-        let packages = collect(fake(&mut asked, "", (0, NAMES)), || panic!("Looked"));
+        let packages = collect(fake(&mut asked, "", (0, LISTED)), || panic!("Looked"));
         assert_eq!(packages, Ok(Packages::default()));
         assert_eq!(asked, [PENDING.join(" ")]);
     }
@@ -450,12 +509,13 @@ mod tests {
     fn rejects_unexpected_rows() {
         for rows in [
             "too-few",
-            "app/org.example.App/x86_64\tflathub",
-            "app/org.example.App/x86_64/stable/more\tflathub",
-            "other/org.example.App/x86_64/stable\tflathub",
-            "app//x86_64/stable\tflathub",
-            "app/org.example.App/x86_64/stable\t",
-            "app/org.example.App/x86_64/stable\tflathub\textra",
+            "app/org.example.App/x86_64/stable\tflathub",
+            "app/org.example.App/x86_64\tflathub\tabc",
+            "app/org.example.App/x86_64/stable/more\tflathub\tabc",
+            "other/org.example.App/x86_64/stable\tflathub\tabc",
+            "app//x86_64/stable\tflathub\tabc",
+            "app/org.example.App/x86_64/stable\t\tabc",
+            "app/org.example.App/x86_64/stable\tflathub\tabc\textra",
         ] {
             assert!(parse_pending(rows).is_err(), "{rows}");
         }
@@ -509,25 +569,34 @@ mod tests {
     #[test]
     #[ignore = "reads this machine's remotes and needs about 500 MB; run by hand"]
     fn updates_match_what_flatpak_lists() {
-        let columns = "--columns=name,application,version,branch,arch,origin";
+        let columns = "--columns=name,application,version,branch,arch,origin,commit";
         let rows = output(command(&["remote-ls", "--updates", columns]).output()).unwrap();
+        let columns = "--columns=application,arch,branch,origin,options";
+        let installed = output(command(&["list", "--all", columns]).output()).unwrap();
         let or = |value: &str, other: &str| if value.is_empty() { other } else { value }.to_owned();
         let mut expected: Vec<_> = rows
             .lines()
-            .map(|row| {
+            .filter_map(|row| {
                 let fields: Vec<_> = row.split('\t').collect();
-                let [name, id, version, branch, arch, origin] = fields[..] else {
+                let [name, id, version, branch, arch, origin, commit] = fields[..] else {
                     panic!("{row}");
                 };
+                // Less what is offered although it is the image that is installed.
+                let copy = format!("{id}\t{arch}\t{branch}\t{origin}\t");
+                let image = format!("alt-id={commit}");
+                let mut copies = installed.lines().filter(|line| line.starts_with(&copy));
+                if copies.clone().next().is_some() && copies.all(|line| line.contains(&image)) {
+                    return None;
+                }
                 let app_id = format!("{id}//{branch}");
                 let repo = format!("{LABEL}{origin}");
-                (
+                Some((
                     or(name, id),
                     arch.to_owned(),
                     or(version, branch),
                     repo,
                     app_id,
-                )
+                ))
             })
             .collect();
         expected.sort();
@@ -563,7 +632,7 @@ mod tests {
             let mut fields = row.split('\t');
             let (full, origin) = (fields.next().unwrap(), fields.next().unwrap());
             reported.push(fields.next().unwrap_or_default());
-            pending_rows.push_str(&format!("{full}\t{origin}\n"));
+            pending_rows.push_str(&format!("{full}\t{origin}\t\n"));
         }
         let pending = parse_pending(&pending_rows).unwrap();
         let read = versions(&pending, &installations());
@@ -583,6 +652,45 @@ mod tests {
                 .count()
         );
         assert!(mismatched.is_empty(), "{mismatched:?}");
+    }
+
+    /// `remote-ls --updates` lists everything installed from an OCI remote, however current,
+    /// because it offers image digests and compares them with commits.
+    #[test]
+    fn an_image_that_is_already_installed_is_not_an_update() {
+        let offered = |id: &str| format!("app/{id}/x86_64/stable\tfedora\t005681e2ebcb\n");
+        let copy = |id: &str, origin: &str, options: &str| {
+            format!("{id}/x86_64/stable\t{origin}\t{id}\t{options}\n")
+        };
+        let pending: String = [
+            "current",
+            "newer",
+            "one-copy-behind",
+            "unlisted",
+            "other-remote",
+        ]
+        .map(offered)
+        .concat();
+        let installed = [
+            copy("current", "fedora", "system,alt-id=005681e2ebcb,current"),
+            copy("newer", "fedora", "system,alt-id=8943fa63fb7f,current"),
+            copy("one-copy-behind", "fedora", "system,alt-id=005681e2ebcb"),
+            copy("one-copy-behind", "fedora", "user,alt-id=8943fa63fb7f"),
+            copy("other-remote", "flathub", "system,alt-id=005681e2ebcb"),
+        ]
+        .concat();
+        let mut asked = Vec::new();
+        let packages = collect(fake(&mut asked, &pending, (0, &installed)), Vec::new).unwrap();
+        let listed: Vec<_> = packages.iter().map(|p| p.name).collect();
+        assert_eq!(
+            listed,
+            ["newer", "one-copy-behind", "other-remote", "unlisted"]
+        );
+
+        let current = offered("current");
+        let installed = copy("current", "fedora", "system,alt-id=005681e2ebcb");
+        let packages = collect(fake(&mut asked, &current, (0, &installed)), Vec::new).unwrap();
+        assert!(packages.is_empty());
     }
 
     #[test]

@@ -32,6 +32,11 @@ jobs:
             echo "::error::Tag $GITHUB_REF_NAME does not match version $version in project.spec"
             exit 1
           fi
+          cargo_version=$(sed -n '/^version = /{s/.*"\(.*\)"/\1/p;q}' Cargo.toml)
+          if [[ $cargo_version != "$version" ]]; then
+            echo "::error::Version $cargo_version in Cargo.toml does not match $version in project.spec"
+            exit 1
+          fi
           mkdir -p "$RUNNER_TEMP/rpmbuild/SOURCES"
           git archive --prefix="$name-$version/" \
             -o "$RUNNER_TEMP/rpmbuild/SOURCES/$name-$version.tar.gz" HEAD
