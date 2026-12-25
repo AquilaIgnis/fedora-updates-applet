@@ -19,6 +19,7 @@ mod packages;
 mod panel;
 mod panels;
 mod programs;
+mod progress;
 mod protocol;
 mod repo;
 mod session;

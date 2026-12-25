@@ -82,7 +82,10 @@ fn panel_size(updates: &Updates, expanded: bool) -> Size<Pixels> {
     let mut height = HEADER + 2.;
     if expanded {
         height += FOOTER;
-        if !updates.packages.is_empty() {
+        // Kept at its full height, so it does not grow as DNF starts on each package.
+        if updates.installing() {
+            height += COLUMNS + ROW * VISIBLE_ROWS as f32;
+        } else if !updates.packages.is_empty() {
             height += COLUMNS + ROW * updates.packages.len().min(VISIBLE_ROWS) as f32;
         }
         if updates.warning.is_some() {
@@ -278,6 +281,8 @@ pub struct Panel {
     window_rows: Option<usize>,
     focus: FocusHandle,
     scroll: UniformListScrollHandle,
+    /// Of the list that takes the updates' place while installing.
+    activity_scroll: UniformListScrollHandle,
 }
 
 impl Panel {
@@ -299,6 +304,8 @@ impl Panel {
         let appearance = cx.observe_window_appearance(window, |this, window, cx| {
             this.set_system_theme(window.appearance().into(), cx)
         });
+        let activity_scroll = UniformListScrollHandle::new();
+        install::follow(&activity_scroll, &updates);
         Self {
             system_theme: window.appearance().into(),
             _appearance: appearance,
@@ -316,6 +323,7 @@ impl Panel {
             window_rows: None,
             focus,
             scroll: UniformListScrollHandle::new(),
+            activity_scroll,
         }
     }
 
@@ -380,6 +388,13 @@ impl Panel {
     pub fn set_updates(&mut self, updates: Updates, window: &mut Window, cx: &mut Context<Self>) {
         if self.updates.packages != updates.packages {
             self.scroll.scroll_to_item_strict(0, ScrollStrategy::Top);
+        }
+        // New lines are followed, unless the user has scrolled back to look at others.
+        let follows = !self.updates.installing()
+            || self.updates.activity.installing != updates.activity.installing
+            || install::at_end(&self.activity_scroll);
+        if follows && self.updates.activity != updates.activity {
+            install::follow(&self.activity_scroll, &updates);
         }
         self.updates = updates;
         self.resize(window, cx);
@@ -510,21 +525,26 @@ impl Panel {
             "u" if control && self.expanded() && !self.settings_open && !event.is_held => {
                 self.install(window, cx)
             }
-            "down" | "up" | "pagedown" | "pageup"
-                if !self.settings_open && !self.updates.packages.is_empty() =>
-            {
-                let handle = self.scroll.0.borrow().base_handle.clone();
+            "down" | "up" | "pagedown" | "pageup" if !self.settings_open => {
+                // Whichever list is shown.
+                let (list, rows) = if self.updates.installing() {
+                    (&self.activity_scroll, self.updates.activity.items.len())
+                } else {
+                    (&self.scroll, self.updates.packages.len())
+                };
+                let Some(last) = rows.checked_sub(1) else {
+                    return;
+                };
+                let handle = list.0.borrow().base_handle.clone();
                 let top = (-handle.offset().y / px(ROW)) as usize;
                 let page = ((handle.bounds().size.height / px(ROW)) as usize).max(1);
-                let last = self.updates.packages.len() - 1;
                 let next = match event.keystroke.key.as_str() {
                     "up" => top.saturating_sub(1),
                     "pageup" => top.saturating_sub(page),
                     "down" => top + 1,
                     _ => top + page,
                 };
-                self.scroll
-                    .scroll_to_item_strict(next.min(last), ScrollStrategy::Top);
+                list.scroll_to_item_strict(next.min(last), ScrollStrategy::Top);
                 cx.notify();
             }
             _ => {}
@@ -934,45 +954,52 @@ impl Render for Panel {
                                 .child(error.to_owned()),
                         )
                     })
-                    .when(!self.updates.packages.is_empty(), |panel| {
-                        let packages = self.updates.packages.clone();
-                        let label = if matches!(self.updates.phase, Phase::Failed | Phase::Checking)
-                        {
-                            "Previous results"
-                        } else {
-                            "Package"
-                        };
-                        panel
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_shrink_0()
-                                    .items_center()
-                                    .justify_between()
-                                    .px(px(18.))
-                                    .h(px(COLUMNS))
-                                    .bg(rgb(palette.column_header))
-                                    .text_size(px(12.))
-                                    .text_color(rgb(palette.header_text))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .child(label)
-                                    .child("New version"),
-                            )
-                            .child(
-                                uniform_list("packages", packages.len(), move |range, _, _| {
-                                    range
-                                        .map(|i| package_row(i, packages.get(i), palette))
-                                        .collect()
-                                })
-                                .track_scroll(&self.scroll)
-                                .with_decoration(ScrollIndicator(palette.scroll_thumb))
-                                .flex_1(),
-                            )
+                    .when(self.updates.installing(), |panel| {
+                        panel.child(self.activity_view(palette))
                     })
+                    .when(
+                        !self.updates.installing() && !self.updates.packages.is_empty(),
+                        |panel| {
+                            let packages = self.updates.packages.clone();
+                            let label =
+                                if matches!(self.updates.phase, Phase::Failed | Phase::Checking) {
+                                    "Previous results"
+                                } else {
+                                    "Package"
+                                };
+                            panel
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_shrink_0()
+                                        .items_center()
+                                        .justify_between()
+                                        .px(px(18.))
+                                        .h(px(COLUMNS))
+                                        .bg(rgb(palette.column_header))
+                                        .text_size(px(12.))
+                                        .text_color(rgb(palette.header_text))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .child(label)
+                                        .child("New version"),
+                                )
+                                .child(
+                                    uniform_list("packages", packages.len(), move |range, _, _| {
+                                        range
+                                            .map(|i| package_row(i, packages.get(i), palette))
+                                            .collect()
+                                    })
+                                    .track_scroll(&self.scroll)
+                                    .with_decoration(ScrollIndicator(palette.scroll_thumb))
+                                    .flex_1(),
+                                )
+                        },
+                    )
                     // Keeps the footer at the bottom of a window with nothing to list.
-                    .when(full && self.updates.packages.is_empty(), |panel| {
-                        panel.child(div().flex_1())
-                    })
+                    .when(
+                        full && !self.updates.installing() && self.updates.packages.is_empty(),
+                        |panel| panel.child(div().flex_1()),
+                    )
                     .child(self.install_view(palette))
                     .child(self.footer(cx))
             })

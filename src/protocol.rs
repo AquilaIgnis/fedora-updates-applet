@@ -110,6 +110,11 @@ mod tests {
             system: true,
             flatpak: true,
         });
+        updates.apply_install(&Event::Progress(
+            Source::System,
+            "a-0:1-1.noarch 40% | 1 B/s | 1 MiB | ?".into(),
+        ));
+        assert_eq!(updates.activity.items.len(), 1);
         updates.apply_install(&Event::Finished(Source::System, Err("a\nb".into())));
         updates
     }

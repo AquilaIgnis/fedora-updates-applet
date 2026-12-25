@@ -2,7 +2,8 @@
 //! helper. Flatpak updates run beside it, as the user.
 
 use std::{
-    fs,
+    collections::HashSet,
+    fs::{self, File},
     io::{BufRead, BufReader, Read},
     path::Path,
     process::{Command, Stdio},
@@ -14,7 +15,7 @@ use std::{
 use async_channel::Sender;
 use serde::{Deserialize, Serialize};
 
-use crate::repo::Backend;
+use crate::{progress, repo::Backend};
 
 /// A system service of its own, so closing the applet or losing the desktop session cannot
 /// kill a transaction halfway. Its fixed name also stops two from running at once.
@@ -50,7 +51,7 @@ pub enum Event {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Step {
-    /// With the latest line of output.
+    /// With the latest word on how it is going.
     Running(String),
     Done,
     Failed(String),
@@ -104,6 +105,10 @@ fn transaction_command(log: &Path) -> Command {
         .args(["--quiet", "--wait", "--collect"])
         .arg(format!("--unit={UNIT}"))
         .arg("--setenv=LC_ALL=C.UTF-8")
+        // Has DNF draw how far each package is, though it writes to a file, and leave the
+        // names whole.
+        .arg("--setenv=DNF5_FORCE_INTERACTIVE=1")
+        .arg("--setenv=DNF5_FORCE_COLUMNS=250")
         .arg(format!(
             "--property=StandardOutput=truncate:{}",
             log.display()
@@ -117,14 +122,15 @@ fn transaction_command(log: &Path) -> Command {
     command
 }
 
-/// The root side. Upgrades everything DNF can, from all enabled repositories.
+/// The root side. Upgrades everything DNF can, from all enabled repositories. Each report
+/// holds the lines written since the one before, joined by [`progress::SEPARATOR`].
 pub fn transaction(progress: &mut dyn FnMut(&str)) -> Result<(), String> {
     let log = format!("/run/{UNIT}-{}.log", std::process::id());
     let log = Path::new(&log);
     supervise(transaction_command(log), log, progress)
 }
 
-/// Waits for a command that writes to `log`, passing on the newest line as it goes.
+/// Waits for a command that writes to `log`, passing on what is new in it.
 fn supervise(
     mut command: Command,
     log: &Path,
@@ -137,24 +143,25 @@ fn supervise(
         .stderr(Stdio::piped())
         .spawn()
         .map_err(|error| format!("Could not start the update: {error}"))?;
-    let read = || fs::read(log).map(|bytes| String::from_utf8_lossy(&bytes).into_owned());
-    let mut last = String::new();
+    let mut tail = Tail {
+        path: log,
+        file: None,
+        pending: Vec::new(),
+    };
     let status = loop {
         let status = child
             .try_wait()
             .map_err(|error| format!("Lost track of the update: {error}"))?;
-        if let Some(line) = read().ok().as_deref().and_then(latest_line)
-            && line != last
-        {
-            progress(&line);
-            last = line;
+        let new = tail.read(status.is_some());
+        if !new.is_empty() {
+            progress(&new);
         }
         match status {
             Some(status) => break status,
             None => thread::sleep(POLL),
         }
     };
-    let output = read().unwrap_or_default();
+    let output = fs::read(log).unwrap_or_default();
     let _ = fs::remove_file(log);
     if status.success() {
         return Ok(());
@@ -163,19 +170,50 @@ fn supervise(
     if let Some(mut pipe) = child.stderr.take() {
         let _ = pipe.read_to_string(&mut stderr);
     }
-    Err(explain(&output, &stderr))
+    Err(explain(&String::from_utf8_lossy(&output), &stderr))
 }
 
-fn clean(line: &str) -> String {
-    let text: String = line.chars().filter(|c| !c.is_control()).collect();
-    text.trim().chars().take(200).collect()
+/// Follows a file that a command is still writing.
+struct Tail<'a> {
+    path: &'a Path,
+    file: Option<File>,
+    /// Read, but perhaps not all of a line yet.
+    pending: Vec<u8>,
+}
+
+impl Tail<'_> {
+    /// The lines written since the last reading, each once. What follows the last line break
+    /// or escape waits until it is whole, unless the writing has `ended`.
+    fn read(&mut self, ended: bool) -> String {
+        if self.file.is_none() {
+            self.file = File::open(self.path).ok();
+        }
+        if let Some(file) = &mut self.file {
+            // Carries on from where the last reading stopped.
+            let _ = file.read_to_end(&mut self.pending);
+        }
+        let whole = match ended {
+            true => self.pending.len(),
+            false => self
+                .pending
+                .iter()
+                .rposition(|byte| matches!(byte, b'\n' | b'\r' | 0x1b))
+                .unwrap_or(0),
+        };
+        let text: Vec<u8> = self.pending.drain(..whole).collect();
+        let mut lines = progress::lines(&String::from_utf8_lossy(&text));
+        // DNF redraws the same bars over and over.
+        let mut seen = HashSet::new();
+        lines.retain(|line| seen.insert(line.clone()));
+        lines.join(progress::SEPARATOR)
+    }
 }
 
 fn latest_line(output: &str) -> Option<String> {
     output
         .split(['\n', '\r'])
         .rev()
-        .map(clean)
+        .map(progress::clean)
         .find(|line| !line.is_empty())
 }
 
@@ -197,11 +235,9 @@ fn explain(output: &str, stderr: &str) -> String {
                 to review the key."
             .into();
     }
-    let lines: Vec<_> = output
-        .lines()
-        .map(clean)
-        .filter(|line| !line.is_empty())
-        .collect();
+    // Progress bars name packages, among them some like `libgpg-error`.
+    let mut lines = progress::lines(output);
+    lines.retain(|line| !progress::is_bar(line));
     let first_error = lines.iter().position(|line| {
         let line = line.to_lowercase();
         ["error", "failed", "problem"]
@@ -288,6 +324,9 @@ mod tests {
         let dnf = args.iter().position(|arg| arg == "--").unwrap();
         assert!(args[..dnf].contains(&format!("--unit={UNIT}")));
         assert!(args[..dnf].contains(&"--wait".into()));
+        for variable in ["DNF5_FORCE_INTERACTIVE=1", "DNF5_FORCE_COLUMNS=250"] {
+            assert!(args[..dnf].contains(&format!("--setenv={variable}")));
+        }
         assert!(
             !args[..dnf].contains(&"--pipe".into()),
             "Tied to the applet"
@@ -333,13 +372,25 @@ mod tests {
             assert!(!log.exists(), "The log is cleaned up");
             (result, lines)
         };
-        let (result, lines) =
-            run("printf 'one\\ntwo\\n' > \"$0\"; sleep 0.8; echo three >> \"$0\"");
+        let (result, reports) = run(
+            "printf 'one\\ntwo\\nthr' > \"$0\"; sleep 0.8; printf 'ee\\n\\033[2Athree\\nfour' >> \"$0\"",
+        );
         assert_eq!(result, Ok(()));
-        assert_eq!(lines, ["two", "three"]);
+        // Everything, in order, with no line cut in two.
+        let found: Vec<_> = reports
+            .iter()
+            .flat_map(|report| report.split(progress::SEPARATOR))
+            .collect();
+        assert_eq!(found, ["one", "two", "three", "four"]);
+        assert_eq!(reports[0], "one\u{1e}two");
 
         let (result, _) = run("printf 'Problem: a\\n - b\\n' > \"$0\"; exit 1");
         assert!(result.unwrap_err().starts_with("Problem: a - b\n"));
+        // A package's name is not the reason, though it says "error".
+        let (result, _) = run(
+            "printf '\\033[?25llibgpg-error-0:1-1.x86_64 100%% | 1 B/s | 1 B | 00m00s\\nCurl error (28)\\n' > \"$0\"; exit 1",
+        );
+        assert!(result.unwrap_err().starts_with("Curl error (28)\n"));
         let (result, _) = run("echo 'Public key is not installed.' > \"$0\"; exit 1");
         assert!(result.unwrap_err().contains("sudo dnf upgrade"));
         let (result, _) = run(&format!(

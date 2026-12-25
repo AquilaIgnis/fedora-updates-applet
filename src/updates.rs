@@ -6,6 +6,7 @@ use crate::{
     dnf::Report,
     install::{Event, Source, Step},
     packages::Packages,
+    progress::{self, Activity},
 };
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -25,6 +26,9 @@ pub struct Updates {
     pub warning: Option<String>,
     /// How the last installation went, one entry for each source it covers.
     pub install: Vec<(Source, Step)>,
+    /// What DNF is doing with each package, while something installs.
+    #[serde(default)]
+    pub activity: Activity,
 }
 
 impl Updates {
@@ -79,13 +83,6 @@ impl Updates {
     }
 
     pub fn apply_install(&mut self, event: &Event) {
-        let mut set = |wanted: Source, next: Step| {
-            if let Some((_, step)) = self.install.iter_mut().find(|(s, _)| *s == wanted)
-                && matches!(step, Step::Running(_))
-            {
-                *step = next;
-            }
-        };
         match event {
             Event::Started { system, flatpak } => {
                 let line = match system {
@@ -97,13 +94,38 @@ impl Updates {
                     .filter(|(_, wanted)| **wanted)
                     .map(|(source, _)| (source, Step::Running(line.into())))
                     .collect();
+                self.activity = Activity::default();
             }
             Event::Refused(reason) => {
                 self.install = vec![(Source::System, Step::Failed(reason.clone()))];
             }
-            Event::Progress(source, line) => set(*source, Step::Running(line.clone())),
-            Event::Finished(source, Ok(())) => set(*source, Step::Done),
-            Event::Finished(source, Err(reason)) => set(*source, Step::Failed(reason.clone())),
+            Event::Progress(Source::System, lines) => {
+                let mut said = None;
+                for line in lines.split(progress::SEPARATOR) {
+                    said = self.activity.read(line).or(said);
+                }
+                if let Some(said) = said {
+                    self.set_step(Source::System, Step::Running(said));
+                }
+            }
+            Event::Progress(source, line) => self.set_step(*source, Step::Running(line.clone())),
+            Event::Finished(source, Ok(())) => self.set_step(*source, Step::Done),
+            Event::Finished(source, Err(reason)) => {
+                self.set_step(*source, Step::Failed(reason.clone()))
+            }
+        }
+        // The list comes back once everything is over.
+        if !self.installing() {
+            self.activity = Activity::default();
+        }
+    }
+
+    /// Moves a source on, unless it has already finished.
+    fn set_step(&mut self, wanted: Source, next: Step) {
+        if let Some((_, step)) = self.install.iter_mut().find(|(s, _)| *s == wanted)
+            && matches!(step, Step::Running(_))
+        {
+            *step = next;
         }
     }
 
@@ -186,6 +208,37 @@ mod tests {
         state.apply_install(&Event::Finished(Source::Flatpak, Err("x".into())));
         assert!(!state.installing());
         assert_eq!(state.summary(), "1 update available");
+    }
+
+    #[test]
+    fn progress_of_each_package_is_kept_while_installing() {
+        let mut state = Updates::default();
+        state.finish(Report::Complete(vec![package("rpm")].into()));
+        state.apply_install(&Event::Started {
+            system: true,
+            flatpak: true,
+        });
+        let report = [
+            "Downloading Packages:",
+            "a-0:1-1.noarch 100% | 1 B/s | 2 MiB | 00m00s",
+            "b-0:1-1.noarch 40% [== ] | 1 B/s | 1 MiB | ?",
+        ]
+        .join(progress::SEPARATOR);
+        state.apply_install(&Event::Progress(Source::System, report));
+        assert_eq!(state.activity.items.len(), 2);
+        // One line about it all, not the last bar.
+        assert_eq!(
+            state.install[0].1,
+            Step::Running("Downloading · 1 done".into())
+        );
+        // Flatpak's lines are not DNF's.
+        state.apply_install(&Event::Progress(Source::Flatpak, "Updating 1/2…".into()));
+        assert_eq!(state.activity.items.len(), 2);
+
+        state.apply_install(&Event::Finished(Source::System, Ok(())));
+        assert_eq!(state.activity.items.len(), 2, "Flatpak is still running");
+        state.apply_install(&Event::Finished(Source::Flatpak, Ok(())));
+        assert_eq!(state.activity, Activity::default());
     }
 
     #[test]

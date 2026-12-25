@@ -7,6 +7,7 @@ Why ? Because don't have to install the 200 dependencies the usual gnome or kdeð
 - Highly performant SIMD ,multi-threaded daemon .
 - GPU accelerated, [customizable](docs/styling.md) UI .
 - No dependencies , is a static binary.
+- Built for performance 1.8 MB ram on idle.
 
 ## Look
 
@@ -57,6 +58,12 @@ If your window manager does not start `graphical-session.target`, add
 `~/.cargo/bin/fedora-updates-applet --daemon` to its autostart instead.
 
 # Dev
+
+UI mock downloads
+
+```
+/usr/bin/python3 -I benchit/mock_update.py
+```
 
 ## Build
 
