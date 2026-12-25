@@ -12,9 +12,9 @@ Why ? Because don't have to install the 200 dependencies the usual gnome or kdeð
 ## Look
 
 <p align="center">
-  <img href="" src="repo/1.png" width="32%">
-  <img href="" src="repo/2.png" width="32%">
-  <img href="" src="repo/3.png" width="32%">
+  <img href="#" src="repo/1.png" width="32%">
+  <img href="#" src="repo/2.png" width="32%">
+  <img href="#" src="repo/3.png" width="32%">
 </p>
 
 # Install
