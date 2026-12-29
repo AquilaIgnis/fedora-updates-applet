@@ -21,8 +21,11 @@ jobs:
       # Before the checkout, which without git downloads the files alone, with nothing for
       # "git archive" to read.
       - name: Install tools
-        run: dnf install -y git-core rpm-build copr-cli
+        run: dnf install -y git-core rpm-build copr-cli cargo
       - uses: actions/checkout@v7
+      # What the spec does in %prep, so a stale lock file is found before COPR is sent anything.
+      - name: Check Cargo.lock
+        run: cargo fetch --locked
       - name: Build the source RPM
         run: |
           git config --global --add safe.directory "$GITHUB_WORKSPACE"

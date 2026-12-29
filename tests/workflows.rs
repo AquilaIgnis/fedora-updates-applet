@@ -60,6 +60,23 @@ fn a_crate_that_is_not_at_the_specs_version_is_refused() {
     assert!(COPR.contains(r#"if [[ $cargo_version != "$version" ]]; then"#));
 }
 
+/// COPR stops in %prep when Cargo.lock lags behind Cargo.toml, as it did for 1.0.2, so the
+/// workflow makes the same check first. A test cannot look at the lock file itself: cargo
+/// brings it up to date before it builds the tests, unless given --locked.
+#[test]
+fn a_stale_cargo_lock_is_refused_before_copr_gets_it() {
+    let lines: Vec<_> = COPR.lines().map(str::trim).collect();
+    let at = |wanted: &str| lines.iter().position(|line| line.starts_with(wanted));
+    let check = at("run: cargo fetch --locked").expect("checks Cargo.lock");
+    assert!(check < at("rpmbuild -bs ").expect("makes the source RPM"));
+    let install = at("run: dnf install ").expect("installs the tools");
+    assert!(
+        lines[install]
+            .split_whitespace()
+            .any(|word| word == "cargo")
+    );
+}
+
 /// The spec downloads the crates as it builds.
 #[test]
 fn copr_builds_with_network_access() {
